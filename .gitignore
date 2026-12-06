@@ -1,0 +1,16 @@
+# build output
+build/
+dist/
+*.exe
+__pycache__/
+*.pyc
+
+# local / personal data (never commit)
+dev_tools/
+old_icons/
+oui_cache.json
+settings.json
+router_debug.log
+*.log
+*.bak*
+.env

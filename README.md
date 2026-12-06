@@ -1,0 +1,53 @@
+# Husnexa Net Control
+
+Windows desktop app to see who is on your network and to **block** or **speed-limit** any device from your
+FiberHome (StormFiber) modem. Built with Python and customtkinter. Crafted by M.Husnan.
+
+## Features
+
+- **Router Control** – log in to the modem, see every device with its real name, and per device:
+  - **Block / Unblock** (works on both 2.4 GHz and 5 GHz Wi-Fi)
+  - **Speed Limit** (Mbps) and **Reset Speed**
+  - **Logout** (the modem allows only one login at a time; the app also logs out when it closes)
+- **Connected Devices** – network scan with names, MAC, vendor, nicknames and trust flags
+- **Live Speed & Stats** – real-time traffic graph and ping
+- **PC Apps & Hotspot** – apps running on this PC and hotspot info
+- Themes: Dark, Light, Ocean, Purple (remembered between runs)
+- System tray icon, optional "Start with Windows"
+
+## How blocking works (FiberHome SR1041E modem, `http://192.168.100.1`)
+
+Phones usually connect to the modem's Wi-Fi, and Android uses a **different private MAC for each Wi-Fi name**, so the
+app remembers every MAC a device was seen with and applies Block / Speed Limit to all of them.
+
+Block = Wi-Fi black MAC list + LAN MAC filter + a very small speed limit (8 Kbps). The MAC lists cut 5 GHz clients,
+the speed limit covers 2.4 GHz clients, where the lists are not enforced by this firmware.
+
+Notes:
+- The modem keeps at most **5 speed-limit rules per direction** (a block uses one per MAC).
+- Log in with the modem's **admin** account. A limited account (for example `user` on the 192.168.1.1 router) can read
+  the device list but cannot block or limit.
+- For devices with a private MAC, set the phone's Wi-Fi privacy option to "Use device MAC" so the MAC does not change.
+
+## Run from source
+
+```powershell
+pip install -r requirements.txt
+python app.py
+```
+
+## Build the .exe
+
+```powershell
+python -m PyInstaller --noconfirm --clean HusnexaNetControl.spec
+```
+
+The result is `dist\HusnexaNetControl.exe`.
+
+## Privacy
+
+Passwords are only typed into the app's login box and sent to your own router. Nothing is stored. Settings
+(theme, remembered device names / MACs) live in `%LOCALAPPDATA%\HusnexaNetControl\settings.json`, and a debug log
+with passwords and session ids redacted is written to `router_debug.log` in the same folder.
+
+Use it only on a network you own or administer.
