@@ -14,3 +14,4 @@ router_debug.log
 *.log
 *.bak*
 .env
+.unslop-anything/

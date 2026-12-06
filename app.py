@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import sys
 import threading
@@ -31,6 +32,7 @@ from network_monitor import (
     ping_host,
 )
 from router_client import FiberHomeClient, RouterDevice, StormFiberMainClient
+import updater
 
 ctk.set_appearance_mode("dark")
 ctk.set_default_color_theme("blue")
@@ -79,6 +81,69 @@ _ACTIVE_MAP: dict[str, str] = {}
 def tc(color: str) -> str:
     """Map a base (Dark palette) colour through the active theme."""
     return _ACTIVE_MAP.get(color.upper(), color)
+
+
+def _ring_color() -> str:
+    # black / white are not keys of any theme map, so the theme walker leaves the ring alone
+    return "#000000" if ctk.get_appearance_mode() == "Light" else "#FFFFFF"
+
+
+def make_keyboard_accessible(widget, activate) -> None:
+    """customtkinter widgets are drawn on a canvas that Tab skips. Make it take focus (only while the
+    widget is enabled), show a visible ring while focused, and run `activate` on Space / Enter."""
+    canvas = getattr(widget, "_canvas", None)
+    if canvas is None:
+        return
+
+    def enabled(_win: str = "") -> str:
+        try:
+            return "1" if str(widget.cget("state")) == "normal" else "0"
+        except Exception:
+            return "1"
+
+    canvas.configure(takefocus=canvas.register(enabled))
+
+    def ring_on(_e=None) -> None:
+        try:
+            if isinstance(widget, ctk.CTkButton):
+                widget._kb_prev = (widget.cget("border_width"), widget.cget("border_color"))
+                widget.configure(border_width=2, border_color=_ring_color())
+            else:
+                canvas.configure(
+                    highlightthickness=2, highlightbackground=canvas.cget("bg"), highlightcolor=_ring_color()
+                )
+        except Exception:
+            pass
+
+    def ring_off(_e=None) -> None:
+        try:
+            if isinstance(widget, ctk.CTkButton):
+                width, color = getattr(widget, "_kb_prev", (0, None))
+                widget.configure(border_width=width)
+                if color is not None:
+                    widget.configure(border_color=color)
+            else:
+                canvas.configure(highlightthickness=0)
+        except Exception:
+            pass
+
+    def fire(_e=None) -> str:
+        if enabled() == "1":
+            activate()
+        return "break"
+
+    canvas.bind("<FocusIn>", ring_on, add="+")
+    canvas.bind("<FocusOut>", ring_off, add="+")
+    canvas.bind("<space>", fire, add="+")
+    canvas.bind("<Return>", fire, add="+")
+
+
+class FocusButton(ctk.CTkButton):
+    """CTkButton that can be reached with Tab and pressed with Space / Enter."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        make_keyboard_accessible(self, self.invoke)
 
 
 def _settings_path() -> str:
@@ -282,6 +347,7 @@ class StormFiberApp(ctk.CTk):
         self.devices: list[ConnectedDevice] = []
         self.router_client: Optional[StormFiberMainClient | FiberHomeClient] = None
         self.router_devices: list[RouterDevice] = []
+        self._router_busy = False  # True while a Block / Speed Limit / Reset call is running on the modem
         self._scanning = False
         self._ping_busy = False
         self.auto_scan_var = ctk.BooleanVar(value=True)
@@ -352,13 +418,13 @@ class StormFiberApp(ctk.CTk):
 
         self.nav_buttons: dict[str, ctk.CTkButton] = {}
         nav_items = [
-            ("router_ctrl", "🎛️  Router Control (1.1)"),
+            ("router_ctrl", "🎛️  Router Control"),
             ("devices", "📱  Connected Devices"),
             ("stats", "📊  Live Speed & Stats"),
             ("apps", "🖥️  PC Apps & Hotspot"),
         ]
         for key, label in nav_items:
-            btn = ctk.CTkButton(
+            btn = FocusButton(
                 sidebar,
                 text=label,
                 anchor="w",
@@ -396,15 +462,17 @@ class StormFiberApp(ctk.CTk):
         )
         self.lbl_gateway.pack(anchor="w", padx=12, pady=(0, 10))
 
-        ctk.CTkSwitch(
+        startup_switch = ctk.CTkSwitch(
             sidebar,
             text="Start with Windows",
             variable=self.startup_var,
             font=ctk.CTkFont(size=11),
             command=self._toggle_startup,
-        ).pack(side="bottom", anchor="w", padx=16, pady=(0, 6))
+        )
+        startup_switch.pack(side="bottom", anchor="w", padx=16, pady=(0, 6))
+        make_keyboard_accessible(startup_switch, startup_switch.toggle)
 
-        ctk.CTkButton(
+        FocusButton(
             sidebar,
             text="⏻  Quit Completely",
             height=30,
@@ -414,10 +482,23 @@ class StormFiberApp(ctk.CTk):
             command=self._on_close,
         ).pack(side="bottom", fill="x", padx=14, pady=(0, 8))
 
+        self._update_info: Optional[updater.UpdateInfo] = None
+        self._update_busy = False
+        self.btn_update = FocusButton(
+            sidebar,
+            text=f"🔄  Check for updates  (v{updater.APP_VERSION})",
+            height=28,
+            fg_color="#334155",
+            font=ctk.CTkFont(size=11),
+            command=self._update_clicked,
+        )
+        self.btn_update.pack(side="bottom", fill="x", padx=14, pady=(0, 8))
+        self.after(4000, lambda: self._check_update(silent=True))  # quiet check shortly after start
+
         theme_row = ctk.CTkFrame(sidebar, fg_color="transparent")
         theme_row.pack(side="bottom", fill="x", padx=14, pady=(0, 8))
         ctk.CTkLabel(theme_row, text="🎨 Theme", font=ctk.CTkFont(size=11)).pack(side="left")
-        ctk.CTkOptionMenu(
+        theme_menu = ctk.CTkOptionMenu(
             theme_row,
             values=list(THEMES),
             variable=self.theme_var,
@@ -425,7 +506,9 @@ class StormFiberApp(ctk.CTk):
             height=26,
             font=ctk.CTkFont(size=11),
             command=self._on_theme_change,
-        ).pack(side="right")
+        )
+        theme_menu.pack(side="right")
+        make_keyboard_accessible(theme_menu, theme_menu._clicked)
 
         # Main Content Area
         self.content = ctk.CTkFrame(self, corner_radius=0, fg_color="#0B1120")
@@ -680,7 +763,7 @@ class StormFiberApp(ctk.CTk):
             font=ctk.CTkFont(size=12),
         ).pack(side="left", padx=(0, 14))
 
-        self.btn_scan = ctk.CTkButton(
+        self.btn_scan = FocusButton(
             controls,
             text="🔄  Scan Network",
             width=150,
@@ -837,7 +920,7 @@ class StormFiberApp(ctk.CTk):
                 if dev.trust_status == "Trusted"
                 else ("#B91C1C" if dev.trust_status == "Blocked-Note" else "#B45309")
             )
-            ctk.CTkButton(
+            FocusButton(
                 actions,
                 text=dev.trust_status,
                 width=95,
@@ -848,7 +931,7 @@ class StormFiberApp(ctk.CTk):
                 command=lambda d=dev: self._cycle_trust(d),
             ).pack(side="left", padx=4)
 
-            ctk.CTkButton(
+            FocusButton(
                 actions,
                 text="Rename",
                 width=68,
@@ -857,7 +940,7 @@ class StormFiberApp(ctk.CTk):
                 command=lambda d=dev: self._rename_device(d),
             ).pack(side="left", padx=4)
 
-            ctk.CTkButton(
+            FocusButton(
                 actions,
                 text="Copy MAC",
                 width=78,
@@ -917,7 +1000,7 @@ class StormFiberApp(ctk.CTk):
             font=ctk.CTkFont(size=22, weight="bold"),
         ).grid(row=0, column=0, sticky="w")
 
-        ctk.CTkButton(
+        FocusButton(
             top,
             text="🔄  Refresh Apps",
             width=130,
@@ -950,7 +1033,7 @@ class StormFiberApp(ctk.CTk):
             wraplength=540,
         ).grid(row=1, column=0, sticky="w", padx=16, pady=(0, 12))
 
-        ctk.CTkButton(
+        FocusButton(
             info_card,
             text="📶  Open Windows Hotspot",
             height=36,
@@ -969,6 +1052,7 @@ class StormFiberApp(ctk.CTk):
             child.destroy()
 
         counts: Counter[str] = Counter()
+        read_error = ""
         try:
             for conn in psutil.net_connections(kind="inet"):
                 if conn.pid and conn.status in ("ESTABLISHED", "SYN_SENT", "CLOSE_WAIT"):
@@ -976,9 +1060,19 @@ class StormFiberApp(ctk.CTk):
                         name = psutil.Process(conn.pid).name()
                         counts[name] += 1
                     except Exception:
-                        pass
-        except Exception:
-            pass
+                        pass  # that process ended or is protected: skip only it
+        except Exception as exc:
+            read_error = f"{type(exc).__name__}: {exc}"
+
+        if read_error:
+            ctk.CTkLabel(
+                self.apps_scroll,
+                text=f"Could not read this PC's connections ({read_error}). Try Refresh Apps, or run the app as administrator.",
+                text_color="#F59E0B",
+                wraplength=560,
+                justify="left",
+            ).pack(pady=24, padx=16)
+            return
 
         if not counts:
             ctk.CTkLabel(
@@ -1037,7 +1131,7 @@ class StormFiberApp(ctk.CTk):
         self.entry_r_pass = ctk.CTkEntry(login_card, width=150, placeholder_text="Router Password", show="*")
         self.entry_r_pass.grid(row=0, column=2, padx=6, pady=12)
 
-        self.btn_r_connect = ctk.CTkButton(
+        self.btn_r_connect = FocusButton(
             login_card,
             text="🔐  Login & Load",
             width=130,
@@ -1045,7 +1139,7 @@ class StormFiberApp(ctk.CTk):
         )
         self.btn_r_connect.grid(row=0, column=3, padx=6, pady=12)
 
-        self.btn_r_refresh = ctk.CTkButton(
+        self.btn_r_refresh = FocusButton(
             login_card,
             text="🔄  Refresh",
             width=95,
@@ -1055,7 +1149,7 @@ class StormFiberApp(ctk.CTk):
         )
         self.btn_r_refresh.grid(row=0, column=4, padx=6, pady=12)
 
-        self.btn_r_logout = ctk.CTkButton(
+        self.btn_r_logout = FocusButton(
             login_card,
             text="🚪  Logout",
             width=95,
@@ -1065,6 +1159,9 @@ class StormFiberApp(ctk.CTk):
             command=self._router_logout,
         )
         self.btn_r_logout.grid(row=0, column=5, padx=6, pady=12)
+
+        for entry in (self.entry_r_url, self.entry_r_user, self.entry_r_pass):
+            entry.bind("<Return>", lambda _e: self._router_connect())
 
         self.lbl_r_status = ctk.CTkLabel(
             login_card,
@@ -1084,6 +1181,8 @@ class StormFiberApp(ctk.CTk):
         return frame
 
     def _router_connect(self) -> None:
+        if str(self.btn_r_connect.cget("state")) == "disabled":
+            return  # a login is already running (Enter pressed twice): the modem allows one login at a time
         url = self.entry_r_url.get().strip() or DEFAULT_ROUTER_URL
         user = self.entry_r_user.get().strip() or "admin"
         pw = self.entry_r_pass.get()
@@ -1161,8 +1260,21 @@ class StormFiberApp(ctk.CTk):
             text="Logged out from router. The router session is now free.", text_color="#22C55E"
         )
 
+    def _router_start_action(self) -> bool:
+        """Claim the modem for one action. The modem handles one request at a time, and a second click
+        would act on a stale card (e.g. Block twice)."""
+        if self._router_busy:
+            self.lbl_r_status.configure(
+                text="Please wait, the previous action is still running on the modem.", text_color="#F59E0B"
+            )
+            return False
+        self._router_busy = True
+        return True
+
     def _router_refresh(self) -> None:
         if not self.router_client or not self.router_client.logged_in:
+            return
+        if self._router_busy:
             return
         self.lbl_r_status.configure(text="Refreshing device list from router...", text_color="#38BDF8")
 
@@ -1229,6 +1341,10 @@ class StormFiberApp(ctk.CTk):
 
     def _render_router_devices(self) -> None:
         self._remember_devices()
+        try:
+            scroll_pos = self.router_scroll._parent_canvas.yview()[0]  # keep the user's place in the list
+        except Exception:
+            scroll_pos = 0.0
         for child in self.router_scroll.winfo_children():
             child.destroy()
 
@@ -1272,7 +1388,7 @@ class StormFiberApp(ctk.CTk):
             btns = ctk.CTkFrame(card, fg_color="transparent")
             btns.grid(row=0, column=1, rowspan=2, padx=12, pady=8, sticky="e")
 
-            ctk.CTkButton(
+            FocusButton(
                 btns,
                 text="⚡ Speed Limit",
                 width=110,
@@ -1282,7 +1398,7 @@ class StormFiberApp(ctk.CTk):
             ).pack(side="left", padx=4)
 
             if dev.max_ds_kbps or dev.max_us_kbps:
-                ctk.CTkButton(
+                FocusButton(
                     btns,
                     text="↺ Reset Speed",
                     width=110,
@@ -1291,7 +1407,7 @@ class StormFiberApp(ctk.CTk):
                     command=lambda d=dev: self._router_reset_speed(d),
                 ).pack(side="left", padx=4)
 
-            ctk.CTkButton(
+            FocusButton(
                 btns,
                 text="✅ Unblock" if dev.is_blocked else "🚫 Block",
                 width=95,
@@ -1300,10 +1416,20 @@ class StormFiberApp(ctk.CTk):
                 command=lambda d=dev: self._router_toggle_block(d),
             ).pack(side="left", padx=4)
 
+        if scroll_pos > 0:
+            try:
+                self.router_scroll.update_idletasks()
+                self.router_scroll._parent_canvas.yview_moveto(scroll_pos)
+            except Exception:
+                pass
+
     def _router_toggle_block(self, dev: RouterDevice) -> None:
         if not self.router_client:
             return
         action = "Unblocking" if dev.is_blocked else "Blocking"
+        if self._router_busy:
+            self._router_start_action()  # only shows the "please wait" message
+            return
         if not dev.is_blocked and self._is_this_pc(dev):
             from tkinter import messagebox
 
@@ -1313,6 +1439,8 @@ class StormFiberApp(ctk.CTk):
                 "Blocking it will cut your own internet, and you could not unblock it from here.\n\nBlock anyway?",
             ):
                 return
+        if not self._router_start_action():
+            return
         self.lbl_r_status.configure(text=f"{action} {dev.name} ({dev.mac})...", text_color="#F59E0B")
 
         macs = self._all_macs(dev)
@@ -1342,9 +1470,12 @@ class StormFiberApp(ctk.CTk):
     def _router_limit_dialog(self, dev: RouterDevice) -> None:
         if not self.router_client:
             return
+        if self._router_busy:
+            self._router_start_action()  # only shows the "please wait" message
+            return
         dialog = ctk.CTkInputDialog(
             text=(
-                f"Set Download Speed Limit (in Mbps) for {dev.name} ({dev.mac}):\n"
+                f"Set the speed limit (in Mbps, applied to download AND upload) for {dev.name} ({dev.mac}):\n"
                 f"Examples: 2 = 2 Mbps, 5 = 5 Mbps, 0 = Unlimited"
             ),
             title="Set Speed Limit",
@@ -1354,13 +1485,27 @@ class StormFiberApp(ctk.CTk):
             return
         try:
             mbps = float(val.strip())
-            dl_kbps = int(mbps * 1024) if mbps > 0 else 0
-            ul_kbps = int(mbps * 1024) if mbps > 0 else 0
-        except ValueError:
-            self.lbl_r_status.configure(text="Invalid number. Enter e.g. 2, 5, or 0.", text_color="#EF4444")
+            if not math.isfinite(mbps) or mbps < 0:
+                raise ValueError(val)
+            dl_kbps = max(1, int(mbps * 1024)) if mbps > 0 else 0
+            ul_kbps = dl_kbps
+        except (ValueError, OverflowError):
+            self.lbl_r_status.configure(
+                text="Invalid number. Enter a positive number such as 2 or 5, or 0 for unlimited.",
+                text_color="#EF4444",
+            )
             return
 
-        self.lbl_r_status.configure(text=f"Applying {mbps} Mbps limit to {dev.name}...", text_color="#F59E0B")
+        if not self._router_start_action():
+            return
+        self.lbl_r_status.configure(
+            text=(
+                f"Removing the speed limit of {dev.name}..."
+                if dl_kbps == 0
+                else f"Applying {mbps:g} Mbps (download and upload) to {dev.name}..."
+            ),
+            text_color="#F59E0B",
+        )
 
         macs = self._all_macs(dev)
 
@@ -1398,6 +1543,8 @@ class StormFiberApp(ctk.CTk):
         """Remove the speed limit of one device (back to unlimited)."""
         if not self.router_client:
             return
+        if not self._router_start_action():
+            return
         self.lbl_r_status.configure(text=f"Resetting speed limit of {dev.name}...", text_color="#F59E0B")
 
         macs = self._all_macs(dev)
@@ -1417,16 +1564,39 @@ class StormFiberApp(ctk.CTk):
         threading.Thread(target=worker, daemon=True).start()
 
     def _after_router_action(self, ok: bool, msg: str) -> None:
-        if ok:
-            self.lbl_r_status.configure(text=msg, text_color="#22C55E")
-            if self.router_client and self.router_client.logged_in:
-                try:
-                    self.router_devices = self.router_client.get_devices()
-                    self._render_router_devices()
-                except Exception:
-                    pass
-        else:
+        if not ok:
+            self._router_busy = False
             self.lbl_r_status.configure(text=msg, text_color="#EF4444")
+            return
+        client = self.router_client
+        if not (client and client.logged_in):
+            self._router_busy = False
+            self.lbl_r_status.configure(text=msg, text_color="#22C55E")
+            return
+        self.lbl_r_status.configure(text=f"{msg}  Updating the list...", text_color="#22C55E")
+
+        def worker() -> None:  # reload off the UI thread so the window never freezes on the modem
+            try:
+                devs, err = client.get_devices(), ""
+            except Exception as exc:
+                devs, err = [], f"{type(exc).__name__}: {exc}"
+            if self._running:
+                self.after(0, lambda: self._finish_router_action(msg, devs, err))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _finish_router_action(self, msg: str, devs: list[RouterDevice], err: str) -> None:
+        self._router_busy = False
+        if err:
+            # the action worked, but the cards still show the old state: say so instead of looking finished
+            self.lbl_r_status.configure(
+                text=f"{msg}  The list could not be refreshed ({err}). Press Refresh to see the new state.",
+                text_color="#F59E0B",
+            )
+            return
+        self.router_devices = devs
+        self.lbl_r_status.configure(text=msg, text_color="#22C55E")
+        self._render_router_devices()
 
     @staticmethod
     def _resource_path(filename: str) -> str:
@@ -1518,6 +1688,122 @@ class StormFiberApp(ctk.CTk):
                         pass
         except Exception:
             pass
+
+    # ------------------------------------------------------------------
+    # In-app update (GitHub Releases)
+    # ------------------------------------------------------------------
+    def _set_update_button(self, text: str, color: str = "#334155") -> None:
+        self.btn_update.configure(text=text, fg_color=color)
+
+    def _reset_update_button(self) -> None:
+        if self._update_info is None:
+            self._set_update_button(f"🔄  Check for updates  (v{updater.APP_VERSION})")
+        else:
+            self._set_update_button(f"⬆  Update to v{self._update_info.version}", "#15803D")
+
+    def _update_clicked(self) -> None:
+        if self._update_busy:
+            return
+        if self._update_info is not None:
+            self._start_update()
+        else:
+            self._check_update(silent=False)
+
+    def _check_update(self, silent: bool) -> None:
+        if self._update_busy or not self._running:
+            return
+        self._update_busy = True
+        if not silent:
+            self._set_update_button("Checking for updates...")
+
+        def worker() -> None:
+            info, err = None, ""
+            try:
+                info = updater.check_for_update()
+            except Exception as exc:  # offline, GitHub down, rate limited...
+                err = f"{type(exc).__name__}"
+            if self._running:
+                self.after(0, lambda: self._on_update_checked(info, err, silent))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _on_update_checked(self, info: Optional[updater.UpdateInfo], err: str, silent: bool) -> None:
+        self._update_busy = False
+        if info is not None:
+            self._update_info = info
+            self._reset_update_button()
+            return
+        if silent:
+            self._reset_update_button()
+            return
+        self._set_update_button(
+            "Could not check (no internet?)" if err else f"You have the latest version (v{updater.APP_VERSION})"
+        )
+        self.after(4000, self._reset_update_button)
+
+    def _start_update(self) -> None:
+        info = self._update_info
+        if info is None:
+            return
+        if self._router_busy:
+            self._set_update_button("Wait: router action running")
+            self.after(3000, self._reset_update_button)
+            return
+        from tkinter import messagebox
+
+        notes = info.notes[:700] + ("..." if len(info.notes) > 700 else "")
+        if not updater.can_self_update():
+            if messagebox.askyesno(
+                "Update available",
+                f"Version {info.version} is available (you have {updater.APP_VERSION}).\n\n"
+                "This copy cannot replace itself (it is not the packaged .exe, or its folder is read-only).\n\n"
+                "Open the download page?",
+            ):
+                import webbrowser
+
+                webbrowser.open(updater.RELEASES_PAGE)
+            return
+        if not messagebox.askyesno(
+            "Update available",
+            f"Version {info.version} is available (you have {updater.APP_VERSION}).\n\n"
+            f"{notes}\n\nDownload and install it now? The app will restart.".replace("\n\n\n\n", "\n\n"),
+        ):
+            return
+
+        self._update_busy = True
+        dest = os.path.join(os.path.dirname(sys.executable), "HusnexaNetControl.update.exe")
+        last = {"pct": -1}
+
+        def progress(done: int, total: int) -> None:
+            pct = int(done * 100 / total) if total else 0
+            if pct != last["pct"] and self._running:
+                last["pct"] = pct
+                self.after(0, lambda: self._set_update_button(f"Downloading update... {pct}%", "#2563EB"))
+
+        def worker() -> None:
+            try:
+                path = updater.download_update(info, dest, progress)
+                err = ""
+            except Exception as exc:
+                path, err = "", f"{type(exc).__name__}: {exc}"
+            if self._running:
+                self.after(0, lambda: self._finish_update(path, err))
+
+        self._set_update_button("Downloading update... 0%", "#2563EB")
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _finish_update(self, path: str, err: str) -> None:
+        self._update_busy = False
+        if err:
+            from tkinter import messagebox
+
+            self._reset_update_button()
+            messagebox.showerror("Update failed", f"The update was not installed.\n\n{err}\n\nThe current version is unchanged.")
+            return
+        self._set_update_button("Restarting...", "#15803D")
+        self.update_idletasks()
+        updater.install_and_restart(path)
+        self._on_close()
 
     def _on_close(self) -> None:
         self._running = False

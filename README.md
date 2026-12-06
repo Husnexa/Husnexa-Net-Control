@@ -29,6 +29,10 @@ press **Login & Load**, then use **Block** or **Speed Limit** on any device.
 - **PC Apps & Hotspot** – apps running on this PC and hotspot info
 - **Themes** – Dark, Light, Ocean, Purple (remembered between runs)
 - System tray icon, optional "Start with Windows"
+- **Updates** – the app checks this repository's latest release a few seconds after it starts. When a newer version
+  exists, the sidebar button turns green ("Update to vX.Y.Z"): click it, confirm, and the app downloads the new
+  `.exe`, verifies it (address, size and SHA-256 checksum) and restarts itself. You can also press
+  "Check for updates" at any time.
 
 ## Screenshots
 
@@ -87,7 +91,17 @@ Passwords are only typed into the app's login box and sent to your own router. N
 (theme, remembered device names / MACs) live in `%LOCALAPPDATA%\HusnexaNetControl\settings.json`, and a debug log
 with passwords and session ids redacted is written to `router_debug.log` in the same folder.
 
+The update check is one anonymous HTTPS request to the GitHub API for this repository's latest release. Nothing about
+you, your PC or your network is sent.
+
 Use it only on a network you own or administer.
+
+## Publishing a new version (for the maintainer)
+
+1. Change `APP_VERSION` in `updater.py` (for example `1.2.0`), build the exe, and test it.
+2. Create a GitHub Release whose tag is `v` + that number (`v1.2.0`) and attach the exe named exactly
+   `HusnexaNetControl.exe`. Installed copies offer the update by themselves.
+3. Copies older than v1.1.0 have no update button, so users of those download the new exe once by hand.
 
 ## License
 
