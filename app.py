@@ -267,8 +267,8 @@ class StormFiberApp(ctk.CTk):
     def __init__(self) -> None:
         super().__init__()
         self.title("Husnexa Net Control")
-        self.geometry("1040x690")
-        self.minsize(900, 590)
+        self.geometry("1180x760")
+        self.minsize(1000, 640)
         self._set_window_icon()
         # customtkinter re-applies its own default icon ~200 ms after start; set ours again afterwards.
         for delay in (300, 900, 2500):
@@ -480,6 +480,21 @@ class StormFiberApp(ctk.CTk):
         it differs from what we applied, and is treated as a new base colour."""
         mapping = _ACTIVE_MAP
         for w in self._theme_widgets(self):
+            if isinstance(w, ctk.CTkScrollableFrame):
+                # a scrollable frame is a plain tk.Frame + canvas: copy the colour of its (themed) outer frame
+                try:
+                    col = w._parent_frame.cget("fg_color")
+                    if isinstance(col, str) and col.startswith("#"):
+                        tk.Frame.configure(w, bg=col)
+                        w._parent_canvas.configure(bg=col)
+                        for card in w.winfo_children():  # rounded cards keep a corner colour = list background
+                            if isinstance(card, ctk.CTkBaseClass):
+                                cur_bg = card.cget("bg_color")
+                                if isinstance(cur_bg, str) and cur_bg.upper() != col.upper():
+                                    card.configure(bg_color=col)
+                except Exception:
+                    pass
+                continue
             if not (w is self or isinstance(w, ctk.CTkBaseClass)):
                 continue
             rec = self._theme_rec.setdefault(w, {})
@@ -917,7 +932,7 @@ class StormFiberApp(ctk.CTk):
 
         ctk.CTkLabel(
             info_card,
-            text="No StormFiber Router Login? Here's what works:",
+            text="Tips: what works without a router login",
             font=ctk.CTkFont(size=14, weight="bold"),
             text_color="#38BDF8",
         ).grid(row=0, column=0, sticky="w", padx=16, pady=(12, 4))
@@ -925,9 +940,9 @@ class StormFiberApp(ctk.CTk):
         ctk.CTkLabel(
             info_card,
             text=(
-                "• Connected Devices (Names + MACs) & Live Speed work 100% without router login.\n"
-                "• To control mobile speeds without StormFiber's password: turn on Windows Mobile Hotspot "
-                "(connect mobiles to your PC) OR plug a personal TP-Link/Tenda router into StormFiber's LAN port."
+                "• Connected Devices (Names + MACs) & Live Speed work without any router login.\n"
+                "• Block / Speed Limit for phones: use the Router Control tab (modem admin login). "
+                "To control phones from this PC instead, turn on Windows Mobile Hotspot and connect them to it."
             ),
             font=ctk.CTkFont(size=12),
             text_color="#CBD5E1",
@@ -1173,6 +1188,10 @@ class StormFiberApp(ctk.CTk):
         self._render_router_devices()
 
     @staticmethod
+    def _fmt_kbps(kbps: int) -> str:
+        return f"{kbps / 1024:g} Mbps" if kbps >= 1024 else f"{kbps} Kbps"
+
+    @staticmethod
     def _name_key(dev: RouterDevice) -> str:
         key = (dev.name or "").strip().lower()
         return "" if key in _GENERIC_NAMES else key
@@ -1230,7 +1249,7 @@ class StormFiberApp(ctk.CTk):
             limit_str = (
                 "Unlimited"
                 if (dev.max_ds_kbps == 0 and dev.max_us_kbps == 0)
-                else f"Limit: ↓ {dev.max_ds_kbps} Kbps / ↑ {dev.max_us_kbps} Kbps"
+                else f"Limit: ↓ {self._fmt_kbps(dev.max_ds_kbps)} / ↑ {self._fmt_kbps(dev.max_us_kbps)}"
             )
 
             ctk.CTkLabel(

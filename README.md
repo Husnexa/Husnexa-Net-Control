@@ -3,6 +3,10 @@
 Windows desktop app to see who is on your network and to **block** or **speed-limit** any device from your
 FiberHome (StormFiber) modem. Built with Python and customtkinter. Crafted by M.Husnan.
 
+![Router Control](docs/screenshots/router-control.png)
+
+*(All names, MACs and IPs in the screenshots are made-up demo data.)*
+
 ## Features
 
 - **Router Control** – log in to the modem, see every device with its real name, and per device:
@@ -12,8 +16,22 @@ FiberHome (StormFiber) modem. Built with Python and customtkinter. Crafted by M.
 - **Connected Devices** – network scan with names, MAC, vendor, nicknames and trust flags
 - **Live Speed & Stats** – real-time traffic graph and ping
 - **PC Apps & Hotspot** – apps running on this PC and hotspot info
-- Themes: Dark, Light, Ocean, Purple (remembered between runs)
+- **Themes** – Dark, Light, Ocean, Purple (remembered between runs)
 - System tray icon, optional "Start with Windows"
+
+## Screenshots
+
+| Connected Devices | Live Speed & Stats |
+|---|---|
+| ![Connected Devices](docs/screenshots/connected-devices.png) | ![Live Speed](docs/screenshots/live-speed.png) |
+
+| PC Apps & Hotspot | Light theme |
+|---|---|
+| ![PC Apps](docs/screenshots/pc-apps.png) | ![Light theme](docs/screenshots/theme-light.png) |
+
+| Ocean theme | Purple theme |
+|---|---|
+| ![Ocean theme](docs/screenshots/theme-ocean.png) | ![Purple theme](docs/screenshots/theme-purple.png) |
 
 ## How blocking works (FiberHome SR1041E modem, `http://192.168.100.1`)
 
@@ -43,6 +61,14 @@ python -m PyInstaller --noconfirm --clean HusnexaNetControl.spec
 ```
 
 The result is `dist\HusnexaNetControl.exe`.
+
+## Re-create the screenshots
+
+```powershell
+python tools/make_screenshots.py
+```
+
+It runs the app with fake demo data and a temporary settings folder, so nothing real is shown or changed.
 
 ## Privacy
 
