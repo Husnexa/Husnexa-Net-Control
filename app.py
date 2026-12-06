@@ -516,6 +516,23 @@ class StormFiberApp(ctk.CTk):
         self.content.grid_columnconfigure(0, weight=1)
         self.content.grid_rowconfigure(0, weight=1)
 
+        # Footer strip: the HX logo, bottom right of every tab
+        footer = ctk.CTkFrame(self.content, fg_color="transparent", height=46, corner_radius=0)
+        footer.grid(row=1, column=0, sticky="ew")
+        footer.pack_propagate(False)
+        try:
+            hx = Image.open(self._resource_path("hx_logo.png")).convert("RGBA")
+            height = 24
+            width = round(hx.width * height / hx.height)
+            self._footer_logo = ctk.CTkImage(light_image=hx, dark_image=hx, size=(width, height))
+            # pack(side="right") fills from the right edge: name first, then the logo to its left
+            ctk.CTkLabel(
+                footer, text="by M.Husnan", font=ctk.CTkFont(size=12, weight="bold"), text_color="#F8FAFC"
+            ).pack(side="right", padx=(6, 22), pady=(0, 8))
+            ctk.CTkLabel(footer, image=self._footer_logo, text="").pack(side="right", pady=(0, 8))
+        except Exception:
+            pass  # the logo is decoration: never stop the app for it
+
         self.tabs: dict[str, ctk.CTkFrame] = {
             "router_ctrl": self._build_router_ctrl_tab(),
             "stats": self._build_stats_tab(),
@@ -627,7 +644,7 @@ class StormFiberApp(ctk.CTk):
     def _show_tab(self, name: str) -> None:
         for k, frame in self.tabs.items():
             if k == name:
-                frame.grid(row=0, column=0, sticky="nsew", padx=20, pady=20)
+                frame.grid(row=0, column=0, sticky="nsew", padx=20, pady=(20, 0))
                 self.nav_buttons[k].configure(fg_color="#2563EB")
             else:
                 frame.grid_forget()

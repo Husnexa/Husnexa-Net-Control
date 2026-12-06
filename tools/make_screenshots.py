@@ -104,7 +104,7 @@ app.lbl_gw_ping.configure(text="Router Ping: 2 ms")
 app.lbl_subnet.configure(text="Subnet: 192.168.1.0/24")
 app.lbl_devices_quick.configure(text=f"Connected Devices: {len(SCAN)}")
 app.lbl_iface.configure(text="Adapter: Ethernet\nPC IP: 192.168.1.10")
-app.lbl_gateway.configure(text="Router IP: 192.168.100.1")
+app.lbl_gateway.configure(text="Router IP: 192.168.1.1")
 
 # router tab
 app.entry_r_url.delete(0, "end")

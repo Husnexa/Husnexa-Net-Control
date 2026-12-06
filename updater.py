@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from typing import Callable, Optional
 from urllib.parse import urlparse
 
-APP_VERSION = "1.1.0"  # keep equal to the release tag (without the "v") when you publish a new release
+APP_VERSION = "1.1.1"  # keep equal to the release tag (without the "v") when you publish a new release
 REPO = "Husnexa/Husnexa-Net-Control"
 ASSET_NAME = "HusnexaNetControl.exe"
 API_URL = f"https://api.github.com/repos/{REPO}/releases/latest"

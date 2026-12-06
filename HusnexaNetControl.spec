@@ -1,7 +1,7 @@
 # -*- mode: python ; coding: utf-8 -*-
 from PyInstaller.utils.hooks import collect_all
 
-datas = [('logo.png', '.'), ('app.ico', '.'), ('tray_icon.png', '.')]
+datas = [('logo.png', '.'), ('app.ico', '.'), ('tray_icon.png', '.'), ('hx_logo.png', '.')]
 binaries = []
 hiddenimports = ['pystray._win32']
 tmp_ret = collect_all('customtkinter')
