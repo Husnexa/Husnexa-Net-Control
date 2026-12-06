@@ -7,6 +7,17 @@ FiberHome (StormFiber) modem. Built with Python and customtkinter. Crafted by M.
 
 *(All names, MACs and IPs in the screenshots are made-up demo data.)*
 
+## Download
+
+Get **`HusnexaNetControl.exe`** from the [latest release](../../releases/latest) and run it. No install and no Python needed
+(Windows 10 / 11).
+
+Windows SmartScreen may say "Windows protected your PC" because the file is not code-signed: click **More info → Run anyway**.
+If you prefer, [run it from source](#run-from-source) instead.
+
+**Quick start:** open *Router Control*, keep `http://192.168.100.1`, enter the modem **admin** username and password,
+press **Login & Load**, then use **Block** or **Speed Limit** on any device.
+
 ## Features
 
 - **Router Control** – log in to the modem, see every device with its real name, and per device:
@@ -77,3 +88,7 @@ Passwords are only typed into the app's login box and sent to your own router. N
 with passwords and session ids redacted is written to `router_debug.log` in the same folder.
 
 Use it only on a network you own or administer.
+
+## License
+
+[MIT](LICENSE) © M.Husnan
