@@ -20,28 +20,8 @@ press **Login & Load**, then use **Block** or **Speed Limit** on any device.
 
 ## Android app
 
-The same modem control for your phone. Get **`HusnexaNetControl.apk`** from the [latest release](../../releases/latest),
-open it on the phone and allow "install unknown apps" for the app you opened it from (Android asks once).
-Android 8.0 or newer. The file is signed with the maintainer's own key (certificate name `M.Husnan`), not by Google Play.
-
-- **Router** – log in to the modem (`http://192.168.100.1`, admin account) and use five sections:
-  **Devices** (names, Block, Speed Limit), **Wi-Fi** (change name and password, switch 2.4 / 5 GHz on or off),
-  **Speed test** (the modem's own internet line), **Parental** (schedules with allowed times and devices) and
-  **Modem** (restart, change the modem login password).
-- **Devices**, **Speed**, **Apps** and **Settings** tabs for the phone's own network view.
-- **Updates** – the app checks this repository's latest release; the update is downloaded, checked (address, size and
-  SHA-256) and handed to Android's installer.
-- The modem allows one login at a time: press **Logout** when you are done. Changing the Wi-Fi password or restarting the
-  modem disconnects your phone for a while.
-
-The source is in [`android/`](android). Build it with JDK 17 and the Android SDK:
-
-```powershell
-cd android
-.\gradlew.bat testDebugUnitTest assembleRelease
-```
-
-A release build needs your own `android/keystore.properties` and keystore (both are git-ignored and never committed).
+The phone version lives in its own repository: **[Husnexa-Net-Control-Android](https://github.com/Husnexa/Husnexa-Net-Control-Android)**.
+Download the apk from its [latest release](https://github.com/Husnexa/Husnexa-Net-Control-Android/releases/latest).
 
 ## Features
 
@@ -127,9 +107,6 @@ Use it only on a network you own or administer.
 2. Create a GitHub Release whose tag is `v` + that number (`v1.2.0`) and attach the exe named exactly
    `HusnexaNetControl.exe`. Installed copies offer the update by themselves.
 3. Copies older than v1.1.0 have no update button, so users of those download the new exe once by hand.
-4. The Android app uses the same release: set `versionName` in `android/app/build.gradle.kts` to the tag without the `v`,
-   raise `versionCode`, build and attach the apk named exactly `HusnexaNetControl.apk` to the same release.
-
 ## License
 
 [MIT](LICENSE) © M.Husnan
