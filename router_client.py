@@ -16,6 +16,8 @@ import urllib.request
 from dataclasses import dataclass
 from typing import Any, Optional
 
+from modem_tools import ModemToolsMixin
+
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 
 _LOG_PATH = os.path.join(
@@ -486,8 +488,9 @@ var $ = function(x){{
         return True, (f"Set {dl_kbps} Kbps limit on {mac_up}" if dl_kbps > 0 else f"Removed speed limit on {mac_up}")
 
 
-class FiberHomeClient:
-    """Client for FiberHome SR1041E (`/cgi-bin/JSONAPI`)."""
+class FiberHomeClient(ModemToolsMixin):
+    """Client for FiberHome SR1041E (`/cgi-bin/JSONAPI`). Wi-Fi, speed test, parental control and restart
+    come from ModemToolsMixin (modem_tools.py)."""
 
     BLOCK_KBPS = 8  # speed a "blocked" device is squeezed to (the MAC lists only cut 5 GHz clients)
 

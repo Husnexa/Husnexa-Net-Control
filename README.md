@@ -29,6 +29,12 @@ Download the apk from its [latest release](https://github.com/Husnexa/Husnexa-Ne
   - **Block / Unblock** (works on both 2.4 GHz and 5 GHz Wi-Fi)
   - **Speed Limit** (Mbps) and **Reset Speed**
   - **Logout** (the modem allows only one login at a time; the app also logs out when it closes)
+- **More modem tools** (FiberHome modem only; after login a bar shows *Devices / Wi-Fi / Speed test / Parental / Modem*):
+  - **Wi-Fi** – change the name and the password of the 2.4 GHz and 5 GHz networks, switch each band on or off
+    (the app reads the change back from the modem to confirm it)
+  - **Speed test** – measures the modem's own internet line (download and upload)
+  - **Parental control** – schedules with allowed times and days, add or remove devices, master switch
+  - **Modem** – restart the modem and change its admin login password
 - **Connected Devices** – network scan with names, MAC, vendor, nicknames and trust flags
 - **Live Speed & Stats** – real-time traffic graph and ping
 - **PC Apps & Hotspot** – apps running on this PC and hotspot info
@@ -40,6 +46,14 @@ Download the apk from its [latest release](https://github.com/Husnexa/Husnexa-Ne
   "Check for updates" at any time.
 
 ## Screenshots
+
+| Wi-Fi | Speed test |
+|---|---|
+| ![Wi-Fi](docs/screenshots/modem-wifi.png) | ![Speed test](docs/screenshots/modem-speedtest.png) |
+
+| Parental control | Modem |
+|---|---|
+| ![Parental control](docs/screenshots/modem-parental.png) | ![Modem](docs/screenshots/modem-modem.png) |
 
 | Connected Devices | Live Speed & Stats |
 |---|---|
@@ -89,6 +103,15 @@ python tools/make_screenshots.py
 ```
 
 It runs the app with fake demo data and a temporary settings folder, so nothing real is shown or changed.
+`python tools/make_modem_screenshots.py` does the same for the modem tool pictures, using a fake modem.
+
+## Tests
+
+```powershell
+python -m unittest discover -s tests
+```
+
+The tests talk to a fake modem on `127.0.0.1` (`tests/fake_modem.py`), never to your real one.
 
 ## Privacy
 

@@ -31,6 +31,7 @@ from network_monitor import (
     get_active_network_info,
     ping_host,
 )
+from modem_tools_ui import SECTIONS as ROUTER_SECTIONS, ModemToolsUI
 from router_client import FiberHomeClient, RouterDevice, StormFiberMainClient
 import updater
 
@@ -348,6 +349,7 @@ class StormFiberApp(ctk.CTk):
         self.router_client: Optional[StormFiberMainClient | FiberHomeClient] = None
         self.router_devices: list[RouterDevice] = []
         self._router_busy = False  # True while a Block / Speed Limit / Reset call is running on the modem
+        self.router_section = "Devices"  # which Router Control section is open (Devices, Wi-Fi, Speed test, ...)
         self._scanning = False
         self._ping_busy = False
         self.auto_scan_var = ctk.BooleanVar(value=True)
@@ -1124,11 +1126,11 @@ class StormFiberApp(ctk.CTk):
     def _build_router_ctrl_tab(self) -> ctk.CTkFrame:
         frame = ctk.CTkFrame(self.content, fg_color="transparent")
         frame.grid_columnconfigure(0, weight=1)
-        frame.grid_rowconfigure(2, weight=1)
+        frame.grid_rowconfigure(3, weight=1)
 
         ctk.CTkLabel(
             frame,
-            text="Husnexa Router Control (Names, Block & Speed Limit)",
+            text="Husnexa Router Control (Devices, Wi-Fi, Parental & more)",
             font=ctk.CTkFont(size=22, weight="bold"),
         ).grid(row=0, column=0, sticky="w", pady=(0, 12))
 
@@ -1191,11 +1193,50 @@ class StormFiberApp(ctk.CTk):
         )
         self.lbl_r_status.grid(row=1, column=0, columnspan=7, sticky="w", padx=14, pady=(0, 10))
 
+        # Sections (Devices / Wi-Fi / Speed test / Parental / Modem): shown after login on the 192.168.100.1 modem
+        self.section_bar = ctk.CTkFrame(frame, fg_color="transparent")
+        self.section_bar.grid(row=2, column=0, sticky="w", pady=(0, 8))
+        self.section_buttons: dict[str, FocusButton] = {}
+        for i, name in enumerate(ROUTER_SECTIONS):
+            btn = FocusButton(
+                self.section_bar, text=name, width=110, height=32,
+                fg_color="#2563EB" if name == "Devices" else "#334155",
+                command=lambda n=name: self._router_section_select(n),
+            )
+            btn.grid(row=0, column=i, padx=(0, 8))
+            self.section_buttons[name] = btn
+        self.section_bar.grid_remove()
+
         self.router_scroll = ctk.CTkScrollableFrame(frame, fg_color="#111827", corner_radius=12)
-        self.router_scroll.grid(row=2, column=0, sticky="nsew")
+        self.router_scroll.grid(row=3, column=0, sticky="nsew")
         self.router_scroll.grid_columnconfigure(0, weight=1)
+        self.tools = ModemToolsUI(self, FocusButton, make_keyboard_accessible)
 
         return frame
+
+    def _router_section_select(self, name: str) -> None:
+        self.router_section = name
+        for n, b in self.section_buttons.items():
+            b.configure(fg_color="#2563EB" if n == name else "#334155")
+        if name == "Devices":
+            self._render_router_devices()
+        else:
+            self.tools.show(name)
+
+    def _router_session_ended(self, msg: str, color: str) -> None:
+        """The login is over (logout, modem restart, new modem password): back to the login screen state."""
+        self.router_client = None
+        self.router_devices = []
+        self._router_busy = False
+        self.btn_r_refresh.configure(state="disabled")
+        self.btn_r_logout.configure(state="disabled")
+        self.section_bar.grid_remove()
+        self.router_section = "Devices"
+        for n, b in self.section_buttons.items():
+            b.configure(fg_color="#2563EB" if n == "Devices" else "#334155")
+        self.tools.reset()
+        self._render_router_devices()
+        self.lbl_r_status.configure(text=msg, text_color=color)
 
     def _router_connect(self) -> None:
         if str(self.btn_r_connect.cget("state")) == "disabled":
@@ -1235,6 +1276,14 @@ class StormFiberApp(ctk.CTk):
             self.router_devices = devs
             self.btn_r_refresh.configure(state="normal")
             self.btn_r_logout.configure(state="normal")
+            self.tools.reset()
+            self.router_section = "Devices"
+            for n, b in self.section_buttons.items():
+                b.configure(fg_color="#2563EB" if n == "Devices" else "#334155")
+            if isinstance(client, FiberHomeClient):  # the extra sections need the 192.168.100.1 modem
+                self.section_bar.grid()
+            else:
+                self.section_bar.grid_remove()
             if getattr(client, "login_level", 0) == 1:
                 self.lbl_r_status.configure(
                     text=(
@@ -1270,12 +1319,7 @@ class StormFiberApp(ctk.CTk):
         threading.Thread(target=worker, daemon=True).start()
 
     def _after_router_logout(self) -> None:
-        self.router_client = None
-        self.router_devices = []
-        self._render_router_devices()
-        self.lbl_r_status.configure(
-            text="Logged out from router. The router session is now free.", text_color="#22C55E"
-        )
+        self._router_session_ended("Logged out from router. The router session is now free.", "#22C55E")
 
     def _router_start_action(self) -> bool:
         """Claim the modem for one action. The modem handles one request at a time, and a second click
@@ -1292,6 +1336,9 @@ class StormFiberApp(ctk.CTk):
         if not self.router_client or not self.router_client.logged_in:
             return
         if self._router_busy:
+            return
+        if self.router_section != "Devices":
+            self.tools.refresh(self.router_section)
             return
         self.lbl_r_status.configure(text="Refreshing device list from router...", text_color="#38BDF8")
 
@@ -1358,6 +1405,8 @@ class StormFiberApp(ctk.CTk):
 
     def _render_router_devices(self) -> None:
         self._remember_devices()
+        if self.router_section != "Devices":
+            return  # another section (Wi-Fi, Parental, ...) is open: the list is drawn when Devices is picked again
         try:
             scroll_pos = self.router_scroll._parent_canvas.yview()[0]  # keep the user's place in the list
         except Exception:
