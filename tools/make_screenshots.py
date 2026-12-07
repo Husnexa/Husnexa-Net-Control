@@ -112,6 +112,7 @@ app.entry_r_url.insert(0, A.DEFAULT_ROUTER_URL)
 app.router_devices = ROUTER
 app.btn_r_refresh.configure(state="normal")
 app.btn_r_logout.configure(state="normal")
+app.section_bar.grid()  # the Devices / Wi-Fi / Speed test / Parental / Modem bar shown after a FiberHome login
 app.lbl_r_status.configure(text=f"Loaded {len(ROUTER)} device(s) from router.", text_color="#22C55E")
 app._render_router_devices()
 
