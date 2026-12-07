@@ -15,3 +15,15 @@ router_debug.log
 *.bak*
 .env
 .unslop-anything/
+
+# Android build output / local-only files (never commit)
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+android/keystore.properties
+android/.kotlin/
+*.jks
+*.keystore
+.idea/
+android/dist/
