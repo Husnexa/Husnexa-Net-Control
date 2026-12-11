@@ -130,6 +130,10 @@ Use it only on a network you own or administer.
 2. Create a GitHub Release whose tag is `v` + that number (`v1.2.0`) and attach the exe named exactly
    `HusnexaNetControl.exe`. Installed copies offer the update by themselves.
 3. Copies older than v1.1.0 have no update button, so users of those download the new exe once by hand.
+## Support
+
+Questions, problems or ideas: email **[support@husnexa.pk](mailto:support@husnexa.pk)** or [open an issue](https://github.com/Husnexa/Husnexa-Net-Control/issues).
+
 ## License
 
 [MIT](LICENSE) © M.Husnan
