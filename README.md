@@ -5,6 +5,8 @@ FiberHome (StormFiber) modem. Built with Python and customtkinter. Crafted by M.
 
 ![Router Control](docs/screenshots/router-control.png)
 
+![Net Control demo](docs/screenshots/demo.gif)
+
 *(All names, MACs and IPs in the screenshots are made-up demo data.)*
 
 ## Download
