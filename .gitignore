@@ -11,6 +11,7 @@ old_icons/
 oui_cache.json
 settings.json
 router_debug.log
+router.log
 *.log
 *.bak*
 .env

@@ -1,7 +1,7 @@
 """Create the README screenshots with FAKE data (no real devices, names or MACs).
 
 Run:  python tools/make_screenshots.py
-Output: docs/screenshots/*.png
+Output: docs/screenshots/*.png and demo.gif
 It uses a temporary settings folder, so your real settings are never touched.
 """
 from __future__ import annotations
@@ -20,7 +20,7 @@ sys.path.insert(0, ROOT)
 
 import ctypes  # noqa: E402
 
-from PIL import ImageGrab  # noqa: E402
+from PIL import Image, ImageGrab  # noqa: E402
 
 import app as A  # noqa: E402
 from device_scanner import ConnectedDevice  # noqa: E402
@@ -43,7 +43,7 @@ A.StormFiberApp._tick_ping = lambda self: None
 ROUTER = [
     RouterDevice(0, "Pixel-8", "3A:7C:11:2B:90:E4", "192.168.1.12", 0, 0, False, "Wi-Fi 5G"),
     RouterDevice(1, "Galaxy-S23", "5E:21:8D:C0:47:19", "192.168.1.15", 2048, 2048, False, "Wi-Fi 2.4G"),
-    RouterDevice(2, "iPhone-15", "A6:3F:52:7B:0D:C8", "192.168.1.18", 0, 0, True, "Wi-Fi 2.4G"),
+    RouterDevice(2, "iPhone-15", "A6:3F:52:7B:0D:C8", "192.168.1.18", 8, 8, True, "Wi-Fi 2.4G"),
     RouterDevice(3, "Redmi-Note-13", "76:D4:09:EE:31:5A", "192.168.1.21", 0, 0, False, "Wi-Fi 5G"),
     RouterDevice(4, "Living-Room-TV", "C2:18:6F:A3:7E:44", "192.168.1.24", 5120, 5120, False, "Wi-Fi 2.4G"),
     RouterDevice(5, "Office-Laptop", "9C:EB:E8:12:AB:30", "192.168.1.30", 0, 0, False, "Wi-Fi 5G"),
@@ -123,8 +123,7 @@ app.scan_progress.set(1.0)
 app._render_devices()
 
 
-def grab(name: str) -> None:
-    pump(1.2)
+def window_image():
     hwnd = ctypes.windll.user32.GetParent(app.winfo_id()) or app.winfo_id()
     rect = ctypes.wintypes.RECT()
     # visible frame only (GetWindowRect also includes the invisible resize border / shadow)
@@ -133,6 +132,18 @@ def grab(name: str) -> None:
     img = ImageGrab.grab(bbox=(rect.left, rect.top, rect.right, rect.bottom), all_screens=True)
     if img.width > 1500:
         img = img.resize((1500, round(img.height * 1500 / img.width)))
+    return img
+
+
+def add_frame(img, ms: int) -> None:
+    small = img.convert("RGB").resize((900, round(img.height * 900 / img.width)), Image.LANCZOS)
+    frames.append(small.quantize(256, method=Image.Quantize.FASTOCTREE, dither=Image.Dither.NONE))
+    durations.append(ms)
+
+
+def grab(name: str) -> None:
+    pump(1.2)
+    img = window_image()
     path = os.path.join(OUT, name)
     img.save(path, optimize=True)
     print("saved", path, img.size)
@@ -140,16 +151,28 @@ def grab(name: str) -> None:
 
 import ctypes.wintypes  # noqa: E402
 
+frames, durations = [], []  # the demo GIF
+
 for tab, fname in (("router_ctrl", "router-control.png"), ("devices", "connected-devices.png"),
                    ("stats", "live-speed.png"), ("apps", "pc-apps.png")):
     app._show_tab(tab)
     grab(fname)
+    if tab == "stats":  # the graph moves
+        for _ in range(12):
+            pump(0.5)
+            add_frame(window_image(), 300)
+    else:
+        add_frame(window_image(), 2200)
 
 app._show_tab("router_ctrl")
 for theme, fname in (("Light", "theme-light.png"), ("Ocean", "theme-ocean.png"), ("Purple", "theme-purple.png")):
     app.theme_var.set(theme)
     app._on_theme_change(theme)
     grab(fname)
+    add_frame(window_image(), 1500)
+
+frames[0].save(os.path.join(OUT, "demo.gif"), save_all=True, append_images=frames[1:], duration=durations, loop=0, optimize=True)
+print("saved demo.gif", len(frames), "frames")
 
 app._running = False
 app.destroy()

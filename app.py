@@ -6,11 +6,14 @@ import math
 import os
 import sys
 import threading
+import time
 import tkinter as tk
 import weakref
 import winreg
 from collections import Counter, deque
-from typing import Optional
+from dataclasses import astuple
+from typing import Any, Callable, Optional
+from urllib.parse import urlparse
 
 import customtkinter as ctk
 import psutil
@@ -32,15 +35,17 @@ from network_monitor import (
     ping_host,
 )
 from modem_tools_ui import SECTIONS as ROUTER_SECTIONS, ModemToolsUI
-from router_client import FiberHomeClient, RouterDevice, StormFiberMainClient
+from router_client import FiberHomeClient, RouterDevice, SessionLostError
+import device_macs
+import saved_login
 import updater
 
 ctk.set_appearance_mode("dark")
 ctk.set_default_color_theme("blue")
 
-try:  # own taskbar identity, so Windows shows this app's icon and not python/launcher's
-    import ctypes
+import ctypes  # noqa: E402
 
+try:  # own taskbar identity, so Windows shows this app's icon and not python/launcher's
     ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("Husnexa.NetControl.1")
 except Exception:
     pass
@@ -165,9 +170,6 @@ def load_theme_name() -> str:
         return "Dark"
 
 
-_GENERIC_NAMES = {"", "-", "unknown", "unnamed device", "blocked device (offline)"}
-
-
 def load_router_names() -> dict[str, str]:
     """MAC -> device name as the router reports it (so the Connected Devices tab can show real names)."""
     try:
@@ -222,6 +224,36 @@ def save_known_macs(known: dict[str, list[str]]) -> None:
         except Exception:
             pass
         data["known_macs"] = known
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(data, fh)
+    except Exception:
+        pass
+
+
+def load_limits_before_block() -> dict[str, list[int]]:
+    """MAC -> [down, up] Kbps a device had before it was blocked, put back when it is unblocked."""
+    try:
+        import json
+
+        with open(_settings_path(), encoding="utf-8-sig") as fh:
+            data = json.load(fh).get("limits_before_block", {})
+        return {str(k): [int(v[0]), int(v[1])] for k, v in data.items()}
+    except Exception:
+        return {}
+
+
+def save_limits_before_block(limits: dict[str, list[int]]) -> None:
+    try:
+        import json
+
+        path = _settings_path()
+        data: dict = {}
+        try:
+            with open(path, encoding="utf-8-sig") as fh:
+                data = json.load(fh)
+        except Exception:
+            pass
+        data["limits_before_block"] = limits
         with open(path, "w", encoding="utf-8") as fh:
             json.dump(data, fh)
     except Exception:
@@ -346,15 +378,18 @@ class StormFiberApp(ctk.CTk):
             self.net_info.interface_name if self.net_info else None
         )
         self.devices: list[ConnectedDevice] = []
-        self.router_client: Optional[StormFiberMainClient | FiberHomeClient] = None
+        self.router_client: Optional[FiberHomeClient] = None
         self.router_devices: list[RouterDevice] = []
         self._router_busy = False  # True while a Block / Speed Limit / Reset call is running on the modem
         self.router_section = "Devices"  # which Router Control section is open (Devices, Wi-Fi, Speed test, ...)
         self._scanning = False
+        self._scan_shown: Optional[list] = None  # what the device list shows, to redraw only after a change
+        self._hidden_since: Optional[float] = None  # when the window went to the tray
         self._ping_busy = False
         self.auto_scan_var = ctk.BooleanVar(value=True)
         self.startup_var = ctk.BooleanVar(value=self._is_startup_enabled())
         self.tray_icon: Optional[pystray.Icon] = None
+        self._login_used: Optional[tuple[str, str, str]] = None  # address, username, password of the last login
 
         self.known_macs: dict[str, list[str]] = load_known_macs()
         self.router_names: dict[str, str] = load_router_names()
@@ -394,13 +429,13 @@ class StormFiberApp(ctk.CTk):
                 self._logo_ctk = ctk.CTkImage(
                     light_image=pil_logo,
                     dark_image=pil_logo,
-                    size=(140, 116),
+                    size=(104, 104),
                 )
                 ctk.CTkLabel(
                     sidebar,
                     image=self._logo_ctk,
                     text="",
-                ).pack(anchor="center", padx=16, pady=(16, 4))
+                ).pack(anchor="center", padx=16, pady=(20, 8))
             except Exception:
                 pass
 
@@ -495,7 +530,8 @@ class StormFiberApp(ctk.CTk):
             command=self._update_clicked,
         )
         self.btn_update.pack(side="bottom", fill="x", padx=14, pady=(0, 8))
-        self.after(4000, lambda: self._check_update(silent=True))  # quiet check shortly after start
+        self._update_told = ""  # the version the tray message was shown for
+        self.after(4000, self._update_tick)
 
         theme_row = ctk.CTkFrame(sidebar, fg_color="transparent")
         theme_row.pack(side="bottom", fill="x", padx=14, pady=(0, 8))
@@ -717,13 +753,13 @@ class StormFiberApp(ctk.CTk):
     def _tick_speed(self) -> None:
         if not self._running:
             return
+        self.after(1000, self._tick_speed)  # first, so one failed reading never stops the loop
         sample = self.speed_tracker.sample()
         self.lbl_dl_val.configure(text=format_speed(sample["dl_bps"]))
         self.lbl_ul_val.configure(text=format_speed(sample["ul_bps"]))
         total_session = sample["session_rx"] + sample["session_tx"]
         self.lbl_data_val.configure(text=f"{format_bytes(total_session)}")
         self.speed_graph.push(sample["dl_bps"], sample["ul_bps"])
-        self.after(1000, self._tick_speed)
 
     def _tick_ping(self) -> None:
         if not self._running:
@@ -816,9 +852,23 @@ class StormFiberApp(ctk.CTk):
     def _auto_scan_tick(self) -> None:
         if not self._running:
             return
-        if self.auto_scan_var.get() and not self._scanning:
-            self._start_scan()
         self.after(30000, self._auto_scan_tick)
+        if self._is_hidden():  # in the tray nobody looks at the list
+            self._logout_when_idle()
+        elif self.auto_scan_var.get() and not self._scanning:
+            self._start_scan()
+
+    def _is_hidden(self) -> bool:
+        return self.state() in ("withdrawn", "iconic")
+
+    IDLE_LOGOUT_SEC = 600
+
+    def _logout_when_idle(self) -> None:
+        """The modem allows one login: do not hold it for hours while the app sits in the tray."""
+        if self._hidden_since is None or self.router_client is None or self._router_busy:
+            return
+        if time.monotonic() - self._hidden_since >= self.IDLE_LOGOUT_SEC:
+            self._end_and_logout("Logged out after 10 minutes in the tray, so the modem's only login is free. Log in again to continue.", "#F59E0B")
 
     def _start_scan(self) -> None:
         if self._scanning:
@@ -829,6 +879,7 @@ class StormFiberApp(ctk.CTk):
         if not self.net_info:
             self.lbl_scan_status.configure(text="No active Wi-Fi/Ethernet network detected.")
             return
+        self.speed_tracker.set_interface(self.net_info.interface_name)
 
         self._scanning = True
         self.btn_scan.configure(state="disabled", text="Scanning...")
@@ -844,30 +895,40 @@ class StormFiberApp(ctk.CTk):
                 self.after(0, lambda: self.scan_progress.set(done / max(total, 1)))
 
         def worker() -> None:
-            found = scan_network(
-                subnet_cidr=info.subnet_cidr,
-                local_ip=info.local_ip,
-                local_mac=info.mac_address,
-                gateway_ip=info.gateway_ip,
-                progress_cb=progress_cb,
-            )
+            found, err = None, ""
+            try:
+                found = scan_network(
+                    subnet_cidr=info.subnet_cidr,
+                    local_ip=info.local_ip,
+                    local_mac=info.mac_address,
+                    gateway_ip=info.gateway_ip,
+                    progress_cb=progress_cb,
+                )
+            except Exception as exc:
+                err = f"{type(exc).__name__}: {exc}"
             if self._running:
-                self.after(0, lambda: self._finish_scan(found))
+                self.after(0, lambda: self._finish_scan(found, err))
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _finish_scan(self, found: list[ConnectedDevice]) -> None:
+    def _finish_scan(self, found: Optional[list[ConnectedDevice]], err: str = "") -> None:
         self._scanning = False
-        self.devices = found
         self.btn_scan.configure(state="normal", text="🔄  Scan Network")
         self.scan_progress.set(1.0)
+        if found is None:
+            self.lbl_scan_status.configure(text=f"The scan failed: {err}")
+            return
+        snapshot = [astuple(d) for d in found]  # before drawing, which may fill in the modem's names
 
         unknown_count = sum(1 for d in found if d.trust_status == "Unknown")
         self.lbl_scan_status.configure(
             text=f"Found {len(found)} device(s) online  •  Unknown/Unverified: {unknown_count}"
         )
         self.lbl_devices_quick.configure(text=f"Connected Devices: {len(found)}")
-        self._render_devices()
+        if snapshot != self._scan_shown:
+            self._scan_shown = snapshot
+            self.devices = found
+            self._render_devices()
 
     def _render_devices(self) -> None:
         for child in self.devices_scroll.winfo_children():
@@ -1182,6 +1243,19 @@ class StormFiberApp(ctk.CTk):
         for entry in (self.entry_r_url, self.entry_r_user, self.entry_r_pass):
             entry.bind("<Return>", lambda _e: self._router_connect())
 
+        self.chk_r_remember = ctk.CTkCheckBox(
+            login_card, text="Remember password", font=ctk.CTkFont(size=12), checkbox_width=18, checkbox_height=18,
+            command=self._remember_changed,
+        )
+        self.chk_r_remember.grid(row=1, column=0, columnspan=7, sticky="w", padx=14, pady=(0, 8))
+        make_keyboard_accessible(self.chk_r_remember, self.chk_r_remember.toggle)
+        saved = saved_login.load()
+        if saved:
+            for entry, value in zip((self.entry_r_url, self.entry_r_user, self.entry_r_pass), saved):
+                entry.delete(0, "end")
+                entry.insert(0, value)
+            self.chk_r_remember.select()
+
         self.lbl_r_status = ctk.CTkLabel(
             login_card,
             text="Enter the modem (192.168.100.1) admin username & password to block / limit devices.",
@@ -1191,7 +1265,7 @@ class StormFiberApp(ctk.CTk):
             justify="left",
             wraplength=720,
         )
-        self.lbl_r_status.grid(row=1, column=0, columnspan=7, sticky="w", padx=14, pady=(0, 10))
+        self.lbl_r_status.grid(row=2, column=0, columnspan=7, sticky="w", padx=14, pady=(0, 10))
 
         # Sections (Devices / Wi-Fi / Speed test / Parental / Modem): shown after login on the 192.168.100.1 modem
         self.section_bar = ctk.CTkFrame(frame, fg_color="transparent")
@@ -1228,6 +1302,7 @@ class StormFiberApp(ctk.CTk):
         self.router_client = None
         self.router_devices = []
         self._router_busy = False
+        self.btn_r_connect.configure(state="normal", text="🔐  Login & Load")
         self.btn_r_refresh.configure(state="disabled")
         self.btn_r_logout.configure(state="disabled")
         self.section_bar.grid_remove()
@@ -1238,88 +1313,170 @@ class StormFiberApp(ctk.CTk):
         self._render_router_devices()
         self.lbl_r_status.configure(text=msg, text_color=color)
 
+    # ---- work on the modem: one job at a time, and an answer only counts for the login it was asked with ----
+
+    def _modem_job(self, work: Callable[[FiberHomeClient], Any], done: Callable[[Any, Optional[Exception]], None], lock: bool = True) -> None:
+        """Runs work(client) off the UI thread and then done(result, error) on it. The caller has claimed the modem.
+        lock=False: the work takes client.job_lock itself for each request (the long speed test)."""
+        client = self.router_client
+        if client is None:
+            self._router_busy = False
+            return
+
+        def worker() -> None:
+            res, err = None, None
+            try:
+                if lock:
+                    with client.job_lock:
+                        res = work(client)
+                else:
+                    res = work(client)
+            except Exception as exc:  # noqa: BLE001
+                err = exc
+            if self._running:
+                self.after(0, lambda: self._modem_job_over(client, res, err, done))
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _modem_job_over(self, client: FiberHomeClient, res: Any, err: Optional[Exception], done: Callable[[Any, Optional[Exception]], None]) -> None:
+        if self.router_client is not client:
+            return  # that login is over; nothing on the screen belongs to it any more
+        self._router_busy = False
+        if isinstance(err, SessionLostError):
+            self._end_and_logout("The modem ended your session (it logs out idle sessions). Log in again to continue.", "#F59E0B")
+            return
+        done(res, err)
+        if self.router_client is client and not self._router_busy:
+            self.tools.on_idle()
+
+    @staticmethod
+    def _normalize_url(raw: str) -> str:
+        url = raw.strip() or DEFAULT_ROUTER_URL
+        return url if url.lower().startswith(("http://", "https://")) else "http://" + url
+
+    def _remember_changed(self) -> None:
+        """Ticked: saved after the next login that works (now, when logged in). Unticked: forgotten at once."""
+        if not self.chk_r_remember.get():
+            if not saved_login.forget():
+                self.lbl_r_status.configure(text="The saved password could not be deleted. Try again.", text_color="#EF4444")
+        elif self.router_client is not None and self._login_used is not None:
+            self._save_login(*self._login_used)
+
+    def _save_login(self, url: str, user: str, password: str) -> None:
+        if not saved_login.save(url, user, password):
+            self.chk_r_remember.deselect()
+            self.lbl_r_status.configure(text="Windows could not save the password, so it is not remembered.", text_color="#F59E0B")
+
+    def modem_password_changed(self, new: str) -> None:
+        """The saved password follows a change made in this app."""
+        if self._login_used is None or not self.chk_r_remember.get():
+            return
+        self._login_used = (*self._login_used[:2], new)
+        self.entry_r_pass.delete(0, "end")
+        self.entry_r_pass.insert(0, new)
+        self._save_login(*self._login_used)
+
     def _router_connect(self) -> None:
         if str(self.btn_r_connect.cget("state")) == "disabled":
-            return  # a login is already running (Enter pressed twice): the modem allows one login at a time
-        url = self.entry_r_url.get().strip() or DEFAULT_ROUTER_URL
+            return  # logged in already, or a login / logout is running: the modem allows one login at a time
+        url = self._normalize_url(self.entry_r_url.get())
         user = self.entry_r_user.get().strip() or "admin"
         pw = self.entry_r_pass.get()
+        try:
+            host = urlparse(url).hostname
+        except ValueError:
+            host = None
+        if not host:
+            self.lbl_r_status.configure(text="This is not a valid address. The modem is at http://192.168.100.1", text_color="#F59E0B")
+            return
+        if host == "192.168.1.1":
+            self.lbl_r_status.configure(
+                text="192.168.1.1 is the main router: it cannot block or limit devices from here. Use the modem at http://192.168.100.1",
+                text_color="#F59E0B",
+            )
+            return
         if not pw:
             self.lbl_r_status.configure(text="Please enter your router password first.", text_color="#F59E0B")
             return
 
+        self._login_used = (url, user, pw)
         self.btn_r_connect.configure(state="disabled", text="Logging in...")
         self.lbl_r_status.configure(text=f"Connecting to {url} ...", text_color="#38BDF8")
 
         def worker() -> None:
-            client: StormFiberMainClient | FiberHomeClient = (
-                FiberHomeClient(url) if "192.168.100." in url else StormFiberMainClient(url)
-            )
+            client = FiberHomeClient(url)
+            client.limits_before_block = load_limits_before_block()
             ok, msg = client.login(user, pw)
             devs: list[RouterDevice] = []
+            problem = ""
             if ok:
                 try:
                     devs = client.get_devices()
                 except Exception as exc:
-                    msg = f"Logged in, but failed to load devices: {exc}"
+                    problem = f"Logged in, but failed to load devices: {exc}"
             if self._running:
-                self.after(0, lambda: self._on_router_connected(client, ok, msg, devs))
+                self.after(0, lambda: self._on_router_connected(client, ok, problem or msg, devs, bool(problem)))
+            elif ok:
+                client.logout()  # the app was closed while it logged in
 
         threading.Thread(target=worker, daemon=True).start()
 
     def _on_router_connected(
-        self, client: FiberHomeClient, ok: bool, msg: str, devs: list[RouterDevice]
+        self, client: FiberHomeClient, ok: bool, msg: str, devs: list[RouterDevice], problem: bool = False
     ) -> None:
-        self.btn_r_connect.configure(state="normal", text="🔐  Login & Load")
-        if ok:
-            self.router_client = client
-            self.router_devices = devs
-            self.btn_r_refresh.configure(state="normal")
-            self.btn_r_logout.configure(state="normal")
-            self.tools.reset()
-            self.router_section = "Devices"
-            for n, b in self.section_buttons.items():
-                b.configure(fg_color="#2563EB" if n == "Devices" else "#334155")
-            if isinstance(client, FiberHomeClient):  # the extra sections need the 192.168.100.1 modem
-                self.section_bar.grid()
-            else:
-                self.section_bar.grid_remove()
-            if getattr(client, "login_level", 0) == 1:
-                self.lbl_r_status.configure(
-                    text=(
-                        f"Connected as '{client.username}' (limited account): device list works, but the router "
-                        "will NOT allow Block / Speed Limit. Login with the router ADMIN account."
-                    ),
-                    text_color="#F59E0B",
-                )
-            else:
-                self.lbl_r_status.configure(
-                    text=f"Connected as {client.username} — {len(devs)} device(s) loaded from router.",
-                    text_color="#22C55E",
-                )
-            self._render_router_devices()
-        else:
+        if not ok:
+            self.btn_r_connect.configure(state="normal", text="🔐  Login & Load")
             self.lbl_r_status.configure(text=msg, text_color="#EF4444")
+            return
+        self.router_client = client
+        self.router_devices = devs
+        self._router_busy = False
+        self._hidden_since = time.monotonic() if self._is_hidden() else None
+        self.btn_r_connect.configure(state="disabled", text="✔  Logged in")
+        self.btn_r_refresh.configure(state="normal")
+        self.btn_r_logout.configure(state="normal")
+        self.tools.reset()
+        self.router_section = "Devices"
+        for n, b in self.section_buttons.items():
+            b.configure(fg_color="#2563EB" if n == "Devices" else "#334155")
+        self.section_bar.grid()
+        self.lbl_r_status.configure(
+            text=msg if problem else f"Connected as {client.username} — {len(devs)} device(s) loaded from router.",
+            text_color="#F59E0B" if problem else "#22C55E",
+        )
+        if self.chk_r_remember.get() and self._login_used is not None:
+            self._save_login(*self._login_used)
+        self._render_router_devices()
 
     def _router_logout(self) -> None:
+        if self.router_client is not None:
+            self._end_and_logout("Logged out from router. The router session is now free.", "#22C55E")
+
+    def _end_and_logout(self, msg: str, color: str) -> None:
+        """Leaves the login at once on the screen; the modem gets the logout after the action that may still run."""
         client = self.router_client
-        self.btn_r_logout.configure(state="disabled")
-        self.btn_r_refresh.configure(state="disabled")
-        self.lbl_r_status.configure(text="Logging out from router...", text_color="#F59E0B")
+        if client is None:
+            return
+        self._router_session_ended("Logging out from router...", "#F59E0B")
+        self.btn_r_connect.configure(state="disabled", text="Logging out...")
 
         def worker() -> None:
-            if client is not None and hasattr(client, "logout"):
-                try:
-                    client.logout()
-                except Exception:
-                    pass
+            with client.job_lock:
+                ok = client.logout()
             if self._running:
-                self.after(0, self._after_router_logout)
+                self.after(0, lambda: over(ok))
+
+        def over(ok: bool) -> None:
+            self.btn_r_connect.configure(state="normal", text="🔐  Login & Load")
+            if ok:
+                self.lbl_r_status.configure(text=msg, text_color=color)
+            else:
+                self.lbl_r_status.configure(
+                    text="Logged out here, but the modem could not be reached. It frees the login by itself after a few minutes.",
+                    text_color="#F59E0B",
+                )
 
         threading.Thread(target=worker, daemon=True).start()
-
-    def _after_router_logout(self) -> None:
-        self._router_session_ended("Logged out from router. The router session is now free.", "#22C55E")
 
     def _router_start_action(self) -> bool:
         """Claim the modem for one action. The modem handles one request at a time, and a second click
@@ -1333,28 +1490,18 @@ class StormFiberApp(ctk.CTk):
         return True
 
     def _router_refresh(self) -> None:
-        if not self.router_client or not self.router_client.logged_in:
-            return
-        if self._router_busy:
+        if not self.router_client:
             return
         if self.router_section != "Devices":
             self.tools.refresh(self.router_section)
             return
+        if not self._router_start_action():
+            return
         self.lbl_r_status.configure(text="Refreshing device list from router...", text_color="#38BDF8")
+        self._modem_job(lambda c: c.get_devices(), self._apply_router_refresh)
 
-        def worker() -> None:
-            try:
-                devs = self.router_client.get_devices()  # type: ignore[union-attr]
-                if self._running:
-                    self.after(0, lambda: self._apply_router_refresh(devs, ""))
-            except Exception as exc:
-                if self._running:
-                    self.after(0, lambda: self._apply_router_refresh([], str(exc)))
-
-        threading.Thread(target=worker, daemon=True).start()
-
-    def _apply_router_refresh(self, devs: list[RouterDevice], err: str) -> None:
-        if err:
+    def _apply_router_refresh(self, devs: Optional[list[RouterDevice]], err: Optional[Exception]) -> None:
+        if err is not None or devs is None:
             self.lbl_r_status.configure(text=f"Refresh failed: {err}", text_color="#EF4444")
             return
         self.router_devices = devs
@@ -1367,41 +1514,40 @@ class StormFiberApp(ctk.CTk):
     def _fmt_kbps(kbps: int) -> str:
         return f"{kbps / 1024:g} Mbps" if kbps >= 1024 else f"{kbps} Kbps"
 
-    @staticmethod
-    def _name_key(dev: RouterDevice) -> str:
-        key = (dev.name or "").strip().lower()
-        return "" if key in _GENERIC_NAMES else key
-
     def _remember_devices(self) -> None:
         """Remember every MAC a named device was seen with (a phone has one MAC per Wi-Fi name)."""
-        changed = False
         names_changed = False
         for dev in self.router_devices:
-            key = self._name_key(dev)
             mac = dev.mac.upper()
-            if not key or dev.conn_type == "Offline":
-                continue
-            macs = self.known_macs.setdefault(key, [])
-            if mac not in macs:
-                macs.append(mac)
-                changed = True
-            if self.router_names.get(mac) != dev.name:
+            if dev.conn_type == "Offline":  # a blocked device that is away comes without a name: show its last one
+                dev.name = self.router_names.get(mac, dev.name)
+            elif device_macs.name_key(dev.name) and self.router_names.get(mac) != dev.name:
                 self.router_names[mac] = dev.name
                 names_changed = True
-        if changed:
+        if device_macs.remember(self.known_macs, self.router_devices):
             save_known_macs(self.known_macs)
         if names_changed:
             save_router_names(self.router_names)
             if self.devices:
                 self._render_devices()  # show the real names in the Connected Devices tab
 
-    def _all_macs(self, dev: RouterDevice) -> list[str]:
-        """The device's MAC plus every other MAC remembered under the same name (other Wi-Fi bands)."""
-        macs = [dev.mac.upper()]
-        key = self._name_key(dev)
-        if key and not self._is_this_pc(dev):
-            macs += [m for m in self.known_macs.get(key, []) if m not in macs]
-        return macs
+    def _ask_macs(self, dev: RouterDevice, action: str) -> Optional[list[str]]:
+        """The MACs to act on. Asks first when the device may have others: a name alone does not prove it. None = cancelled."""
+        own = dev.mac.upper()
+        more = device_macs.extras(dev, self.router_devices, self.known_macs, self._is_this_pc(dev))
+        if not more:
+            return [own]
+        from tkinter import messagebox
+
+        answer = messagebox.askyesnocancel(
+            f"{action}: other addresses too?",
+            f"A device named '{dev.name}' was seen earlier with other MAC addresses:\n\n" + "\n".join(more)
+            + "\n\nThey can be the same phone on the other Wi-Fi band, or a different device with the same name.\n\n"
+            f"Yes = {action} all of them\nNo = only {own}",
+        )
+        if answer is None:
+            return None
+        return [own] + more if answer else [own]
 
     def _render_router_devices(self) -> None:
         self._remember_devices()
@@ -1427,7 +1573,9 @@ class StormFiberApp(ctk.CTk):
             card.grid(row=idx, column=0, sticky="ew", padx=8, pady=6)
             card.grid_columnconfigure(0, weight=1)
 
-            status_tag = "BLOCKED" if dev.is_blocked else "ACTIVE"
+            # the lists alone do not stop 2.4 GHz clients: without the throttle the block is not complete
+            throttled = dev.max_ds_kbps == dev.max_us_kbps == FiberHomeClient.BLOCK_KBPS
+            status_tag = ("BLOCKED" if throttled else "PARTLY BLOCKED") if dev.is_blocked else "ACTIVE"
             limit_str = (
                 "Unlimited"
                 if (dev.max_ds_kbps == 0 and dev.max_us_kbps == 0)
@@ -1438,14 +1586,14 @@ class StormFiberApp(ctk.CTk):
                 card,
                 text=f"{dev.name}   [{status_tag}]",
                 font=ctk.CTkFont(size=14, weight="bold"),
-                text_color="#F87171" if dev.is_blocked else "#F8FAFC",
+                text_color=("#F87171" if throttled else "#F59E0B") if dev.is_blocked else "#F8FAFC",
                 anchor="w",
             ).grid(row=0, column=0, sticky="w", padx=14, pady=(10, 0))
 
             conn_badge = f"   |   {dev.conn_type}" if dev.conn_type else ""
             ctk.CTkLabel(
                 card,
-                text=f"MAC: {dev.mac}   |   IP: {dev.ip}{conn_badge}   |   {limit_str}",
+                text=f"MAC: {dev.mac}   |   IP: {dev.ip}{conn_badge}" + ("" if dev.is_blocked else f"   |   {limit_str}"),
                 font=ctk.CTkFont(size=12),
                 text_color="#38BDF8",
                 anchor="w",
@@ -1454,16 +1602,17 @@ class StormFiberApp(ctk.CTk):
             btns = ctk.CTkFrame(card, fg_color="transparent")
             btns.grid(row=0, column=1, rowspan=2, padx=12, pady=8, sticky="e")
 
-            FocusButton(
-                btns,
-                text="⚡ Speed Limit",
-                width=110,
-                height=30,
-                fg_color="#2563EB",
-                command=lambda d=dev: self._router_limit_dialog(d),
-            ).pack(side="left", padx=4)
+            if not dev.is_blocked:  # a new speed would undo the throttle part of the block
+                FocusButton(
+                    btns,
+                    text="⚡ Speed Limit",
+                    width=110,
+                    height=30,
+                    fg_color="#2563EB",
+                    command=lambda d=dev: self._router_limit_dialog(d),
+                ).pack(side="left", padx=4)
 
-            if dev.max_ds_kbps or dev.max_us_kbps:
+            if not dev.is_blocked and (dev.max_ds_kbps or dev.max_us_kbps):
                 FocusButton(
                     btns,
                     text="↺ Reset Speed",
@@ -1505,22 +1654,32 @@ class StormFiberApp(ctk.CTk):
                 "Blocking it will cut your own internet, and you could not unblock it from here.\n\nBlock anyway?",
             ):
                 return
-        if not self._router_start_action():
+        elif not dev.is_blocked:
+            warning = self._path_warning(dev)
+            if warning:
+                from tkinter import messagebox
+
+                if not messagebox.askyesno("Is this your router?", warning):
+                    return
+        macs = self._ask_macs(dev, "Unblock" if dev.is_blocked else "Block")
+        if macs is None or not self._router_start_action():
             return
         self.lbl_r_status.configure(text=f"{action} {dev.name} ({dev.mac})...", text_color="#F59E0B")
 
-        macs = self._all_macs(dev)
+        self._router_action(action, lambda c: self._apply_to_macs(c.unblock_mac if dev.is_blocked else c.block_mac, macs, dev.name))
 
-        def worker() -> None:
-            try:
-                fn = self.router_client.unblock_mac if dev.is_blocked else self.router_client.block_mac  # type: ignore[union-attr]
-                ok, msg = self._apply_to_macs(fn, macs, dev.name)
-            except Exception as exc:
-                ok, msg = False, f"{action} failed: {type(exc).__name__}: {exc}"
-            if self._running:
-                self.after(0, lambda: self._after_router_action(ok, msg))
-
-        threading.Thread(target=worker, daemon=True).start()
+    def _path_warning(self, dev: RouterDevice) -> str:
+        """A warning when this PC may reach the modem through the device that is about to be blocked."""
+        gateway = self.net_info.gateway_ip if self.net_info else ""
+        gateway_mac = next((d.mac.upper() for d in self.devices if d.role == "Router"), "")
+        if (gateway and dev.ip == gateway) or (gateway_mac and dev.mac.upper() == gateway_mac):
+            return f"'{dev.name}' ({dev.ip}) is the router this PC uses.\n\nBlocking it cuts your own internet, and you could not unblock it from here.\n\nBlock anyway?"
+        if not any(self._is_this_pc(d) for d in self.router_devices):
+            return (
+                f"This PC is not in the modem's list, so it goes online through another device, for example your own router.\n\n"
+                f"If '{dev.name}' ({dev.ip}) is that device, blocking it cuts your own internet and you could not unblock it from here.\n\nBlock it?"
+            )
+        return ""
 
     @staticmethod
     def _is_this_pc(dev: RouterDevice) -> bool:
@@ -1562,7 +1721,8 @@ class StormFiberApp(ctk.CTk):
             )
             return
 
-        if not self._router_start_action():
+        macs = self._ask_macs(dev, "Limit")
+        if macs is None or not self._router_start_action():
             return
         self.lbl_r_status.configure(
             text=(
@@ -1573,21 +1733,9 @@ class StormFiberApp(ctk.CTk):
             text_color="#F59E0B",
         )
 
-        macs = self._all_macs(dev)
-
-        def worker() -> None:
-            try:
-                ok, msg = self._apply_to_macs(
-                    lambda m: self.router_client.set_speed_limit_mac(m, dl_kbps, ul_kbps),  # type: ignore[union-attr]
-                    macs,
-                    dev.name,
-                )
-            except Exception as exc:
-                ok, msg = False, f"Speed limit failed: {type(exc).__name__}: {exc}"
-            if self._running:
-                self.after(0, lambda: self._after_router_action(ok, msg))
-
-        threading.Thread(target=worker, daemon=True).start()
+        self._router_action(
+            "Speed limit", lambda c: self._apply_to_macs(lambda m: c.set_speed_limit_mac(m, dl_kbps, ul_kbps), macs, dev.name)
+        )
 
     @staticmethod
     def _apply_to_macs(fn, macs: list[str], name: str) -> tuple[bool, str]:
@@ -1598,71 +1746,67 @@ class StormFiberApp(ctk.CTk):
         extra_ok = 0
         for m in macs[1:]:
             try:
-                ok, _ = fn(m)
+                ok, extra_msg = fn(m)
+                ok = ok and not extra_msg.startswith("Only partly")
+            except SessionLostError:
+                raise
             except Exception:
                 ok = False
             extra_ok += 1 if ok else 0
-        suffix = f"  (+{extra_ok}/{len(macs) - 1} other MAC(s) of {name}, e.g. its other Wi-Fi band)"
+        suffix = f"  (+{extra_ok}/{len(macs) - 1} other MAC(s) of {name})"
+        if first_ok and extra_ok < len(macs) - 1 and not first_msg.startswith("Only partly"):
+            first_msg = f"Only partly done: {first_msg}"
         return first_ok, first_msg + suffix
 
     def _router_reset_speed(self, dev: RouterDevice) -> None:
         """Remove the speed limit of one device (back to unlimited)."""
         if not self.router_client:
             return
-        if not self._router_start_action():
+        macs = self._ask_macs(dev, "Reset")
+        if macs is None or not self._router_start_action():
             return
         self.lbl_r_status.configure(text=f"Resetting speed limit of {dev.name}...", text_color="#F59E0B")
 
-        macs = self._all_macs(dev)
+        self._router_action("Reset", lambda c: self._apply_to_macs(lambda m: c.set_speed_limit_mac(m, 0, 0), macs, dev.name))
 
-        def worker() -> None:
+    def _router_action(self, label: str, work: Callable[[FiberHomeClient], tuple[bool, str]]) -> None:
+        """Runs a Block / Limit / Reset that has claimed the modem, then loads the new list."""
+
+        def job(c: FiberHomeClient) -> tuple[bool, str]:
             try:
-                ok, msg = self._apply_to_macs(
-                    lambda m: self.router_client.set_speed_limit_mac(m, 0, 0),  # type: ignore[union-attr]
-                    macs,
-                    dev.name,
-                )
-            except Exception as exc:
-                ok, msg = False, f"Reset failed: {type(exc).__name__}: {exc}"
-            if self._running:
-                self.after(0, lambda: self._after_router_action(ok, msg))
+                return work(c)
+            finally:
+                limits = dict(c.limits_before_block)
+                if self._running:
+                    self.after(0, lambda: save_limits_before_block(limits))
 
-        threading.Thread(target=worker, daemon=True).start()
+        def done(res: Optional[tuple[bool, str]], err: Optional[Exception]) -> None:
+            ok, msg = res if res is not None else (False, f"{label} failed: {type(err).__name__}: {err}")
+            self._after_router_action(ok, msg)
+
+        self._modem_job(job, done)
 
     def _after_router_action(self, ok: bool, msg: str) -> None:
         if not ok:
-            self._router_busy = False
             self.lbl_r_status.configure(text=msg, text_color="#EF4444")
             return
-        client = self.router_client
-        if not (client and client.logged_in):
-            self._router_busy = False
-            self.lbl_r_status.configure(text=msg, text_color="#22C55E")
-            return
-        self.lbl_r_status.configure(text=f"{msg}  Updating the list...", text_color="#22C55E")
+        color = "#F59E0B" if msg.startswith("Only partly") else "#22C55E"
+        self.lbl_r_status.configure(text=f"{msg}  Updating the list...", text_color=color)
+        self._router_busy = True
 
-        def worker() -> None:  # reload off the UI thread so the window never freezes on the modem
-            try:
-                devs, err = client.get_devices(), ""
-            except Exception as exc:
-                devs, err = [], f"{type(exc).__name__}: {exc}"
-            if self._running:
-                self.after(0, lambda: self._finish_router_action(msg, devs, err))
+        def done(devs: Optional[list[RouterDevice]], err: Optional[Exception]) -> None:
+            if err is not None or devs is None:
+                # the action worked, but the cards still show the old state: say so instead of looking finished
+                self.lbl_r_status.configure(
+                    text=f"{msg}  The list could not be refreshed ({type(err).__name__}: {err}). Press Refresh to see the new state.",
+                    text_color="#F59E0B",
+                )
+                return
+            self.router_devices = devs
+            self.lbl_r_status.configure(text=msg, text_color=color)
+            self._render_router_devices()
 
-        threading.Thread(target=worker, daemon=True).start()
-
-    def _finish_router_action(self, msg: str, devs: list[RouterDevice], err: str) -> None:
-        self._router_busy = False
-        if err:
-            # the action worked, but the cards still show the old state: say so instead of looking finished
-            self.lbl_r_status.configure(
-                text=f"{msg}  The list could not be refreshed ({err}). Press Refresh to see the new state.",
-                text_color="#F59E0B",
-            )
-            return
-        self.router_devices = devs
-        self.lbl_r_status.configure(text=msg, text_color="#22C55E")
-        self._render_router_devices()
+        self._modem_job(lambda c: c.get_devices(), done)
 
     @staticmethod
     def _resource_path(filename: str) -> str:
@@ -1701,6 +1845,7 @@ class StormFiberApp(ctk.CTk):
         threading.Thread(target=self.tray_icon.run, daemon=True).start()
 
     def _minimize_to_tray(self) -> None:
+        self._hidden_since = time.monotonic()
         self.withdraw()
 
     def _restore_from_tray(self, _icon=None, _item=None) -> None:
@@ -1708,9 +1853,12 @@ class StormFiberApp(ctk.CTk):
             self.after(0, self._do_restore)
 
     def _do_restore(self) -> None:
+        self._hidden_since = None
         self.deiconify()
         self.lift()
         self.focus_force()
+        if self.auto_scan_var.get():  # it was paused in the tray
+            self._start_scan()
 
     def _quit_from_tray(self, _icon=None, _item=None) -> None:
         if self._running:
@@ -1775,6 +1923,22 @@ class StormFiberApp(ctk.CTk):
         else:
             self._check_update(silent=False)
 
+    def _update_tick(self) -> None:
+        """Quiet check shortly after the start and every 6 hours: the app can stay in the tray for weeks."""
+        self.after(6 * 3600 * 1000, self._update_tick)
+        if self._update_info is None:
+            self._check_update(silent=True)
+
+    def _tell_update(self, version: str) -> None:
+        """A Windows message, once per version: the green button cannot be seen while the window is hidden."""
+        if version == self._update_told or self.tray_icon is None:
+            return
+        self._update_told = version
+        try:
+            self.tray_icon.notify(f"Version {version} is ready. Open the app and press the green update button.", "Husnexa Net Control: update available")
+        except Exception:
+            pass
+
     def _check_update(self, silent: bool) -> None:
         if self._update_busy or not self._running:
             return
@@ -1798,6 +1962,8 @@ class StormFiberApp(ctk.CTk):
         if info is not None:
             self._update_info = info
             self._reset_update_button()
+            if silent:
+                self._tell_update(info.version)
             return
         if silent:
             self._reset_update_button()
@@ -1873,11 +2039,17 @@ class StormFiberApp(ctk.CTk):
 
     def _on_close(self) -> None:
         self._running = False
-        client = self.router_client
-        if client is not None and hasattr(client, "logout"):
-            t = threading.Thread(target=client.logout, daemon=True)
+        client, self.router_client = self.router_client, None  # also stops a speed test or a read-back loop
+        self.withdraw()
+        if client is not None:
+
+            def free_login() -> None:
+                with client.job_lock:
+                    client.logout()
+
+            t = threading.Thread(target=free_login, daemon=True)
             t.start()
-            t.join(timeout=3.0)  # free the router's single login session before exiting
+            t.join(timeout=8.0)  # free the router's single login session, behind an action that is still running
         if self.tray_icon is not None:
             try:
                 self.tray_icon.stop()
@@ -1886,6 +2058,39 @@ class StormFiberApp(ctk.CTk):
         self.destroy()
 
 
-if __name__ == "__main__":
+def claim_single_instance() -> Optional[int]:
+    """The event other copies use to call this one to the front, or None when a copy is already running (it is called)."""
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateMutexW.restype = k32.CreateEventW.restype = ctypes.c_void_p
+    event = k32.CreateEventW(None, False, False, "Local\\HusnexaNetControl.Show")
+    k32.CreateMutexW(None, False, "Local\\HusnexaNetControl.Running")  # kept until the process ends
+    if ctypes.get_last_error() == 183:  # ERROR_ALREADY_EXISTS
+        ctypes.windll.user32.AllowSetForegroundWindow(-1)
+        k32.SetEvent(ctypes.c_void_p(event))
+        return None
+    return event
+
+
+def main() -> None:
+    event = claim_single_instance()
+    if event is None:
+        return
     app = StormFiberApp()
+
+    def wait_for_calls() -> None:
+        while app._running:
+            if ctypes.windll.kernel32.WaitForSingleObject(ctypes.c_void_p(event), 1000) == 0 and app._running:
+                app._restore_from_tray()
+
+    threading.Thread(target=wait_for_calls, daemon=True).start()
+    if updater.UPDATE_FAILED_ARG in sys.argv:
+        from tkinter import messagebox
+
+        app.after(1500, lambda: messagebox.showerror(
+            "Update failed", "The new version could not replace the old one (the file was in use or protected).\n\n"
+            "The current version is unchanged. You can try again, or download the new exe from the release page."))
     app.mainloop()
+
+
+if __name__ == "__main__":
+    main()

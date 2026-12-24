@@ -1,6 +1,7 @@
-customtkinter>=5.2
-psutil>=5.9
-pystray>=0.19
-Pillow>=10.0
+# the versions the released exe is built and tested with
+customtkinter==6.0.0
+psutil==7.2.2
+pystray==0.19.5
+Pillow==13.0.0
 # only needed to build the .exe:
-pyinstaller>=6.0
+pyinstaller==6.22.3

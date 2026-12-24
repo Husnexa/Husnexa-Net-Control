@@ -18,7 +18,7 @@ Windows SmartScreen may say "Windows protected your PC" because the file is not 
 If you prefer, [run it from source](#run-from-source) instead.
 
 **Quick start:** open *Router Control*, keep `http://192.168.100.1`, enter the modem **admin** username and password,
-press **Login & Load**, then use **Block** or **Speed Limit** on any device.
+press **Login & Load** (tick **Remember password** to type it only once), then use **Block** or **Speed Limit** on any device.
 
 ## Android app
 
@@ -30,6 +30,7 @@ Download the apk from its [latest release](https://github.com/Husnexa/Husnexa-Ne
 - **Router Control** – log in to the modem, see every device with its real name, and per device:
   - **Block / Unblock** (works on both 2.4 GHz and 5 GHz Wi-Fi)
   - **Speed Limit** (Mbps) and **Reset Speed**
+  - **Remember password** (optional, encrypted by Windows)
   - **Logout** (the modem allows only one login at a time; the app also logs out when it closes)
 - **More modem tools** (FiberHome modem only; after login a bar shows *Devices / Wi-Fi / Speed test / Parental / Modem*):
   - **Wi-Fi** – change the name and the password of the 2.4 GHz and 5 GHz networks, switch each band on or off
@@ -42,8 +43,8 @@ Download the apk from its [latest release](https://github.com/Husnexa/Husnexa-Ne
 - **PC Apps & Hotspot** – apps running on this PC and hotspot info
 - **Themes** – Dark, Light, Ocean, Purple (remembered between runs)
 - System tray icon, optional "Start with Windows"
-- **Updates** – the app checks this repository's latest release a few seconds after it starts. When a newer version
-  exists, the sidebar button turns green ("Update to vX.Y.Z"): click it, confirm, and the app downloads the new
+- **Updates** – the app checks this repository's latest release a few seconds after it starts and
+  every 6 hours while it runs. When a newer version exists, Windows shows a message and the sidebar button turns green ("Update to vX.Y.Z"): click it, confirm, and the app downloads the new
   `.exe`, verifies it (address, size and SHA-256 checksum) and restarts itself. You can also press
   "Check for updates" at any time.
 
@@ -71,16 +72,21 @@ Download the apk from its [latest release](https://github.com/Husnexa/Husnexa-Ne
 
 ## How blocking works (FiberHome SR1041E modem, `http://192.168.100.1`)
 
-Phones usually connect to the modem's Wi-Fi, and Android uses a **different private MAC for each Wi-Fi name**, so the
-app remembers every MAC a device was seen with and applies Block / Speed Limit to all of them.
+Phones use a **different private MAC for each Wi-Fi name**, so the app remembers the last MACs a device name was seen
+with. A name is no proof, so before it blocks or limits those other MACs too, it lists them and asks. Two devices with
+the same name that are online together are never treated as one.
 
 Block = Wi-Fi black MAC list + LAN MAC filter + a very small speed limit (8 Kbps). The MAC lists cut 5 GHz clients,
 the speed limit covers 2.4 GHz clients, where the lists are not enforced by this firmware.
 
+When one of the three parts fails, the card says **PARTLY BLOCKED**: the device may still have internet on 2.4 GHz.
+Unblock puts back the speed limit the device had before.
+
 Notes:
 - The modem keeps at most **5 speed-limit rules per direction** (a block uses one per MAC).
-- Log in with the modem's **admin** account. A limited account (for example `user` on the 192.168.1.1 router) can read
-  the device list but cannot block or limit.
+- Log in with the modem's **admin** account. The router at 192.168.1.1 cannot block or
+  limit, so the app does not log in to it.
+- The app logs out by itself after 10 minutes in the tray, because the modem allows only one login at a time.
 - For devices with a private MAC, set the phone's Wi-Fi privacy option to "Use device MAC" so the MAC does not change.
 
 ## Run from source
@@ -117,21 +123,25 @@ The tests talk to a fake modem on `127.0.0.1` (`tests/fake_modem.py`), never to 
 
 ## Privacy
 
-Passwords are only typed into the app's login box and sent to your own router. Nothing is stored. Settings
-(theme, remembered device names / MACs) live in `%LOCALAPPDATA%\HusnexaNetControl\settings.json`, and a debug log
-with passwords and session ids redacted is written to `router_debug.log` in the same folder.
+The modem password is sent only to your own modem. It is saved only when you tick **Remember password**: Windows encrypts it for your
+Windows account (`modem_login.dat`), and removing the tick deletes it. Everything the app saves is in `%LOCALAPPDATA%\HusnexaNetControl`: `settings.json` (theme, remembered device names /
+MACs, speed limits to put back), `devices_config.json` (your nicknames and trust flags), `oui_cache.json` (device makers)
+and `router.log`, a debug log without passwords, keys and session ids. Versions up to 1.2.0 kept the nicknames in
+`%LOCALAPPDATA%\StormFiberNetControl`; they are copied over at the first start and you can delete that folder.
 
-The update check is one anonymous HTTPS request to the GitHub API for this repository's latest release. Nothing about
-you, your PC or your network is sent.
+The app talks to the internet for three things: the update check (one request to the GitHub API), the ping to `8.8.8.8` on
+the Live Speed page, and the maker of an unknown device: `api.macvendors.com` gets the first three bytes
+of its MAC, which name the maker and not the device.
 
 Use it only on a network you own or administer.
 
 ## Publishing a new version (for the maintainer)
 
-1. Change `APP_VERSION` in `updater.py` (for example `1.2.0`), build the exe, and test it.
-2. Create a GitHub Release whose tag is `v` + that number (`v1.2.0`) and attach the exe named exactly
+1. Change `APP_VERSION` in `updater.py` (for example `1.3.0`), build the exe, and test it.
+2. Create a GitHub Release whose tag is `v` + that number (`v1.3.0`) and attach the exe named exactly
    `HusnexaNetControl.exe`. Installed copies offer the update by themselves.
 3. Copies older than v1.1.0 have no update button, so users of those download the new exe once by hand.
+
 ## Support
 
 Questions, problems or ideas: email **[support@husnexa.pk](mailto:support@husnexa.pk)** or [open an issue](https://github.com/Husnexa/Husnexa-Net-Control/issues).

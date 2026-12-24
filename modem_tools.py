@@ -8,6 +8,7 @@ style as block / speed limit. Used as a mixin by ``router_client.FiberHomeClient
 from __future__ import annotations
 
 import re
+import http.client
 import urllib.error
 from dataclasses import dataclass, field
 from typing import Any, Optional
@@ -72,6 +73,9 @@ class SpeedStep:
         return self.progress >= 5
 
 
+NO_ANSWER = (OSError, http.client.HTTPException)
+
+
 def _truthy(v: Any) -> bool:
     return v is True or v == 1 or (isinstance(v, str) and v.strip().lower() in ("1", "true"))
 
@@ -104,6 +108,18 @@ class ModemToolsMixin:
         self._key_phrase = modem_crypto.passphrase(str(cfg.get("acsRandom", ""))) if self._ok(cfg) else None
         return self._key_phrase
 
+    # Sending: urllib raises URLError when the request could not be sent (no connection) and another OSError or
+    # HTTPException when it was sent but no answer came back.
+
+    def _before_sending(self, read: Any) -> Any:
+        """Reads that come before a change: when they fail, the change itself was never sent."""
+        try:
+            return read()
+        except urllib.error.URLError:
+            raise
+        except NO_ANSWER as exc:
+            raise urllib.error.URLError(exc) from exc
+
     # ---- Wi-Fi name / password / radio ----
 
     def _read_wlan(self, index: str) -> Optional[dict[str, Any]]:
@@ -135,14 +151,14 @@ class ModemToolsMixin:
         """Reads one Wi-Fi back to confirm a change; None when the modem is unreachable (Wi-Fi restarting)."""
         try:
             return next((w for w in self.get_wifi() if w.index == index), None)
-        except (OSError, urllib.error.URLError):
+        except NO_ANSWER:
             return None
 
     def set_wifi_name(self, index: str, name: str) -> tuple[bool, str]:
         n = len(name.encode("utf-8"))
         if n < 1 or n > 32:
             return False, "A Wi-Fi name must be 1 to 32 bytes long."
-        w = self._read_wlan(index)
+        w = self._before_sending(lambda: self._read_wlan(index))
         if w is None:
             return False, "Could not read this Wi-Fi from the modem."
         r = self._post_json(  # type: ignore[attr-defined]
@@ -160,10 +176,10 @@ class ModemToolsMixin:
             return False, "A Wi-Fi password must be 8 to 63 characters."
         if any(not 0x20 <= ord(c) <= 0x7E for c in password):
             return False, "Use only English letters, digits and common symbols in the Wi-Fi password."
-        key = self._phrase()
+        key = self._before_sending(self._phrase)
         if not key:
             return False, "The modem did not give the key needed to change the password."
-        w = self._read_wlan(index)
+        w = self._before_sending(lambda: self._read_wlan(index))
         if w is None:
             return False, "Could not read this Wi-Fi from the modem."
         mode = self._auth_mode(w)
@@ -196,16 +212,25 @@ class ModemToolsMixin:
             return False, "Use only English letters, digits and symbols, no spaces."
         if not any(c.isdigit() for c in new) or not any(c.isalpha() for c in new) or all(c.isalnum() for c in new):
             return False, "The modem needs a letter, a digit and a symbol (like @ or #) in the new password."
-        key = self._phrase()
+        key = self._before_sending(self._phrase)
         if not key:
             return False, "The modem did not give the key needed to change the password."
-        r = self._post_json(  # type: ignore[attr-defined]
-            {
-                "cmdType": "SET_WEB_ACCOUNT_PASSWORD", "accountType": 0, "newName": "",
-                "oldPassword": modem_crypto.encrypt(old, key), "newPassword": modem_crypto.encrypt(new, key),
-            }
-        )
+        try:
+            r = self._post_json(  # type: ignore[attr-defined]
+                {
+                    "cmdType": "SET_WEB_ACCOUNT_PASSWORD", "accountType": 0, "newName": "",
+                    "oldPassword": modem_crypto.encrypt(old, key), "newPassword": modem_crypto.encrypt(new, key),
+                }
+            )
+        except urllib.error.URLError as exc:
+            return False, f"The modem could not be reached, so nothing was changed: {exc.reason}"
+        except NO_ANSWER:
+            return False, (
+                "The modem did not answer, so the password may or may not have changed. Log out, then try the new "
+                "password first and the old one after it."
+            )
         if self._ok(r):
+            self.logout()  # type: ignore[attr-defined]  # in case the modem still holds this login
             self.logged_in = False  # type: ignore[attr-defined]
             return True, "Modem password changed. Log in again with the new password."
         if r.get("ret") == -2:
@@ -213,10 +238,12 @@ class ModemToolsMixin:
         return False, f"The modem refused the change (ret={r.get('ret')} {r.get('errorMsg', '')}).".replace(" )", ")")
 
     def reboot(self) -> tuple[bool, str]:
-        """The modem drops the connection while it restarts, so a dropped answer counts as "started"."""
+        """The modem drops the connection while it restarts, so no answer after sending counts as "started"."""
         try:
             r = self._post_json({"cmdType": "reboot"})  # type: ignore[attr-defined]
-        except (OSError, urllib.error.URLError):
+        except urllib.error.URLError as exc:
+            return False, f"The modem could not be reached, so it was not restarted: {exc.reason}"
+        except NO_ANSWER:
             r = {"ret": 0}
         if not self._ok(r):
             return False, f"The modem refused to restart (ret={r.get('ret')})."

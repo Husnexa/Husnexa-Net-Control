@@ -6,8 +6,10 @@ import ipaddress
 import json
 import os
 import re
+import shutil
 import socket
 import subprocess
+import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
@@ -17,11 +19,19 @@ CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 
 BASE_DIR = os.path.join(
     os.environ.get("LOCALAPPDATA") or os.path.expanduser("~"),
-    "StormFiberNetControl",
+    "HusnexaNetControl",
 )
 os.makedirs(BASE_DIR, exist_ok=True)
 CONFIG_PATH = os.path.join(BASE_DIR, "devices_config.json")
 OUI_CACHE_PATH = os.path.join(BASE_DIR, "oui_cache.json")
+for _path in (CONFIG_PATH, OUI_CACHE_PATH):  # versions up to 1.2.0 kept these two in another folder
+    _old = os.path.join(os.path.dirname(BASE_DIR), "StormFiberNetControl", os.path.basename(_path))
+    if not os.path.exists(_path) and os.path.exists(_old):
+        try:
+            shutil.copy2(_old, _path)
+        except OSError:
+            pass
+_vendor_misses: set[str] = set()  # prefixes the online list does not know: not asked again on every scan
 
 # Common OUI prefixes for phones, laptops, and routers (including popular PK brands)
 OUI_VENDORS: dict[str, str] = {
@@ -182,9 +192,9 @@ def lookup_vendor(mac: str, allow_online: bool = True) -> str:
     if prefix in cache:
         return str(cache[prefix])
 
-    if allow_online:
+    if allow_online and len(prefix) == 8 and prefix not in _vendor_misses:
         try:
-            url = f"https://api.macvendors.com/{norm}"
+            url = f"https://api.macvendors.com/{prefix}"  # the maker half only, never the full address
             req = urllib.request.Request(url, headers={"User-Agent": "NetControl/1.0"})
             with urllib.request.urlopen(req, timeout=1.5) as resp:
                 vendor = resp.read().decode("utf-8", errors="ignore").strip()
@@ -192,6 +202,9 @@ def lookup_vendor(mac: str, allow_online: bool = True) -> str:
                     cache[prefix] = vendor
                     _save_json(OUI_CACHE_PATH, cache)
                     return vendor
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                _vendor_misses.add(prefix)
         except Exception:
             pass
 
@@ -337,10 +350,9 @@ def scan_network(
     except Exception:
         network = ipaddress.IPv4Network(f"{local_ip}/24", strict=False)
 
-    hosts = [str(ip) for ip in network.hosts()]
-    if len(hosts) > 254:
+    if network.num_addresses > 256:  # checked before listing: a 255.0.0.0 mask has 16 million addresses
         network = ipaddress.IPv4Network(f"{local_ip}/24", strict=False)
-        hosts = [str(ip) for ip in network.hosts()]
+    hosts = [str(ip) for ip in network.hosts()]
 
     total = len(hosts)
     done = 0

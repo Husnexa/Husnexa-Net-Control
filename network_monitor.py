@@ -148,6 +148,15 @@ class SpeedTracker:
         self._last_rx = rx
         self._last_tx = tx
 
+    def set_interface(self, interface_name: Optional[str]) -> None:
+        """Follow a switch between Wi-Fi and cable; the session total goes on."""
+        if interface_name == self.interface_name:
+            return
+        used_rx, used_tx = self._last_rx - self._start_rx, self._last_tx - self._start_tx
+        self.interface_name = interface_name
+        self._last_rx, self._last_tx = self._read_counters()
+        self._start_rx, self._start_tx = self._last_rx - used_rx, self._last_tx - used_tx
+
     def _read_counters(self) -> tuple[int, int]:
         if self.interface_name:
             per_nic = psutil.net_io_counters(pernic=True)

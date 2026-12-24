@@ -29,7 +29,6 @@ from fake_modem import FakeModem  # noqa: E402
 A.StormFiberApp._start_scan = lambda self: None
 A.StormFiberApp._auto_scan_tick = lambda self: None
 A.StormFiberApp._tick_ping = lambda self: None
-A.StormFiberMainClient = A.FiberHomeClient  # the fake modem is on 127.0.0.1, not 192.168.100.x
 
 modem = FakeModem()
 modem.wlan = {"SSID1": ["Husnexa-Home", "Home#Wifi2024"], "SSID5": ["Husnexa-Home-5G", "Home#Wifi5G24"]}
@@ -42,45 +41,78 @@ def pause(sec: float) -> None:
     time.sleep(sec)
 
 
+def ui(fn):
+    """Runs fn on the window's own thread: Tk calls from another thread fail now and then."""
+    done, box = threading.Event(), {}
+
+    def call() -> None:
+        try:
+            box["result"] = fn()
+        except Exception as exc:  # noqa: BLE001
+            box["error"] = exc
+        done.set()
+
+    app.after(0, call)
+    if not done.wait(30):
+        raise TimeoutError("the window does not answer")
+    if "error" in box:
+        raise box["error"]
+    return box.get("result")
+
+
+def wait_for(cond, sec: float = 90) -> None:
+    end = time.time() + sec
+    while not ui(cond):
+        if time.time() > end:
+            raise TimeoutError(ui(lambda: app.lbl_r_status.cget("text")))
+        pause(0.1)
+
+
 def shot(name: str) -> None:
     pause(0.6)
-    x, y, w, h = app.winfo_rootx(), app.winfo_rooty(), app.winfo_width(), app.winfo_height()
+    x, y, w, h = ui(lambda: (app.winfo_rootx(), app.winfo_rooty(), app.winfo_width(), app.winfo_height()))
     ImageGrab.grab(bbox=(x, y, x + w, y + h)).save(os.path.join(OUT, name + ".png"))
     print("saved", name, flush=True)
 
 
-def wait_idle() -> None:
-    pause(0.4)
-    end = time.time() + 90
-    while app._router_busy and time.time() < end:
-        pause(0.1)
-    pause(0.8)
+def status(text: str) -> None:
+    ui(lambda: app.lbl_r_status.configure(text=text, text_color="#22C55E"))
+
+
+def set_url(url: str) -> None:
+    app.entry_r_url.delete(0, "end")
+    app.entry_r_url.insert(0, url)
+
+
+def show(section: str) -> None:
+    ui(lambda: app._router_section_select(section))
+
+
+def idle() -> bool:
+    return not app._router_busy
 
 
 def scenario() -> None:
-    app.entry_r_url.delete(0, "end")
-    app.entry_r_url.insert(0, modem.url)
-    app.entry_r_pass.insert(0, "test1234")
-    app._router_connect()
-    while app.router_client is None:
-        pause(0.1)
-    pause(1)
-    # same look as a real modem address in the picture (the fake one is on 127.0.0.1)
-    app.entry_r_url.delete(0, "end")
-    app.entry_r_url.insert(0, A.DEFAULT_ROUTER_URL)
+    def login() -> None:
+        set_url(modem.url)
+        app.entry_r_pass.insert(0, "test1234")
+        app._router_connect()
 
-    app._router_section_select("Wi-Fi")
-    while not app.tools.wifi_loaded:
-        pause(0.1)
-    app.tools.show_password.add("SSID1")
-    app.tools.draw_wifi()
-    app.lbl_r_status.configure(text="Wi-Fi settings loaded from the modem.", text_color="#22C55E")
+    ui(login)
+    wait_for(lambda: app.router_client is not None)
+    # same look as a real modem address in the picture (the fake one is on 127.0.0.1)
+    ui(lambda: set_url(A.DEFAULT_ROUTER_URL))
+
+    show("Wi-Fi")
+    wait_for(lambda: app.tools.wifi_loaded and idle())
+    ui(lambda: (app.tools.show_password.add("SSID1"), app.tools.draw_wifi()))
+    status("Wi-Fi settings loaded from the modem.")
     shot("modem-wifi")
 
-    app._router_section_select("Speed test")
-    app.tools.start_speed_test()
-    wait_idle()
-    app.lbl_r_status.configure(text="Done. The numbers are the modem's averages.", text_color="#22C55E")
+    show("Speed test")
+    ui(app.tools.start_speed_test)
+    wait_for(idle)
+    status("Done. The numbers are the modem's averages.")
     shot("modem-speedtest")
 
     c = app.router_client
@@ -90,13 +122,13 @@ def scenario() -> None:
     c.add_time(sid, "09:00", "22:00", {5, 6})
     c.add_parental_device(sid, "AA:BB:CC:00:00:03", "Guest-Phone")
     c.set_parental_enabled(True)
-    app._router_section_select("Parental")
-    pause(1.5)
-    app.lbl_r_status.configure(text="Parental control settings loaded from the modem.", text_color="#22C55E")
+    show("Parental")
+    wait_for(lambda: app.tools.parental is not None and idle())
+    status("Parental control settings loaded from the modem.")
     shot("modem-parental")
 
-    app._router_section_select("Modem")
-    app.lbl_r_status.configure(text=f"Connected as admin.", text_color="#22C55E")
+    show("Modem")
+    status("Connected as admin.")
     shot("modem-modem")
 
 

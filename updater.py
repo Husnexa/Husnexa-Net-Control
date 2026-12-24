@@ -1,7 +1,7 @@
 """In-app update from this project's public GitHub Releases (Crafted by M.Husnan).
 
 The check is one anonymous HTTPS request to the GitHub API. Nothing about the user, the PC or the
-network is sent. The download is verified (host, size and SHA-256 when GitHub reports one) before it
+network is sent. The download is verified (host, size and SHA-256) before it
 replaces the running exe.
 """
 
@@ -19,7 +19,7 @@ from dataclasses import dataclass
 from typing import Callable, Optional
 from urllib.parse import urlparse
 
-APP_VERSION = "1.2.0"  # keep equal to the release tag (without the "v") when you publish a new release
+APP_VERSION = "1.2.1"  # keep equal to the release tag (without the "v") when you publish a new release
 REPO = "Husnexa/Husnexa-Net-Control"
 ASSET_NAME = "HusnexaNetControl.exe"
 API_URL = f"https://api.github.com/repos/{REPO}/releases/latest"
@@ -30,6 +30,7 @@ ALLOWED_HOSTS = (
     "objects.githubusercontent.com",
     "release-assets.githubusercontent.com",
 )
+UPDATE_FAILED_ARG = "--update-failed"  # the app is started with it when the new exe could not be put in place
 USER_AGENT = "HusnexaNetControl-updater"
 
 
@@ -39,7 +40,7 @@ class UpdateInfo:
     notes: str
     url: str
     size: int
-    sha256: str  # "" when the release does not report one
+    sha256: str  # "" when the release does not report one: then it is not installed
 
 
 def parse_version(text: str) -> tuple[int, ...]:
@@ -61,15 +62,23 @@ def _host_ok(url: str, hosts: tuple[str, ...], require_https: bool) -> bool:
     return (parts.hostname or "").lower() in hosts
 
 
+class _CheckedRedirect(urllib.request.HTTPRedirectHandler):
+    """Every address is checked before anything is asked from it."""
+
+    def __init__(self, hosts: tuple[str, ...], require_https: bool) -> None:
+        self.hosts, self.require_https = hosts, require_https
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001, ANN201
+        if not _host_ok(newurl, self.hosts, self.require_https):
+            raise ValueError(f"Download was redirected to an untrusted address: {newurl}")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def _open(url: str, timeout: float, hosts: tuple[str, ...], require_https: bool):
     if not _host_ok(url, hosts, require_https):
         raise ValueError(f"Refusing to use an untrusted address: {url}")
     req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/vnd.github+json"})
-    resp = urllib.request.urlopen(req, timeout=timeout)
-    if not _host_ok(resp.geturl(), hosts, require_https):  # after redirects
-        resp.close()
-        raise ValueError(f"Download was redirected to an untrusted address: {resp.geturl()}")
-    return resp
+    return urllib.request.build_opener(_CheckedRedirect(hosts, require_https)).open(req, timeout=timeout)
 
 
 def check_for_update(
@@ -102,7 +111,18 @@ def can_self_update() -> bool:
     """Only the packaged exe in a folder the user can write to can replace itself."""
     if not getattr(sys, "frozen", False):
         return False
-    return os.access(os.path.dirname(sys.executable), os.W_OK)
+    return folder_writable(os.path.dirname(sys.executable))
+
+
+def folder_writable(folder: str) -> bool:
+    """Really creates a file: os.access says yes even for C:\\Program Files."""
+    try:
+        fd, path = tempfile.mkstemp(prefix="husnexa_", dir=folder)
+        os.close(fd)
+        os.remove(path)
+        return True
+    except OSError:
+        return False
 
 
 def download_update(
@@ -113,6 +133,8 @@ def download_update(
     require_https: bool = True,
 ) -> str:
     """Download to `dest` (a temporary name next to the exe) and verify it. Returns the path."""
+    if not info.size or not info.sha256:
+        raise ValueError("This release has no size or checksum, so it cannot be verified.")
     sha = hashlib.sha256()
     done = 0
     try:
@@ -127,9 +149,9 @@ def download_update(
                 done += len(chunk)
                 if progress:
                     progress(done, total)
-        if info.size and done != info.size:
+        if done != info.size:
             raise ValueError(f"Download is incomplete ({done} of {info.size} bytes).")
-        if info.sha256 and sha.hexdigest() != info.sha256:
+        if sha.hexdigest() != info.sha256:
             raise ValueError("Download is corrupt: its checksum does not match the release.")
         with open(dest, "rb") as f:
             if f.read(2) != b"MZ":
@@ -143,27 +165,34 @@ def download_update(
     return dest
 
 
-def install_and_restart(new_exe: str, target_exe: Optional[str] = None) -> None:
+def install_and_restart(new_exe: str, target_exe: Optional[str] = None, tries: int = 30) -> None:
     """Start a tiny script that waits for this app to exit, swaps the exe and starts it again.
 
     The caller must close the app right after this returns."""
     target = target_exe or sys.executable
     script = os.path.join(tempfile.gettempdir(), "husnexa_update.cmd")
+    # The paths go in as variables: written into the file, a folder name outside the console code page becomes "?????".
+    # ping (by full path) is the wait: `timeout` can be another program that comes first in PATH.
     lines = [
         "@echo off",
         "set PYINSTALLER_RESET_ENVIRONMENT=1",
         "set tries=0",
         ":wait",
         "set /a tries+=1",
-        "timeout /t 1 /nobreak >nul",
-        f'move /y "{new_exe}" "{target}" >nul 2>&1',
-        "if errorlevel 1 (",
-        "  if %tries% lss 30 goto wait",
-        ")",
-        f'start "" "{target}"',
+        '"%SystemRoot%\\System32\\PING.EXE" -n 2 127.0.0.1 >nul',
+        'move /y "%HUSNEXA_NEW%" "%HUSNEXA_TARGET%" >nul 2>&1',
+        "if not errorlevel 1 goto done",
+        f"if %tries% lss {tries} goto wait",
+        'del "%HUSNEXA_NEW%" >nul 2>&1',
+        f'start "" "%HUSNEXA_TARGET%" {UPDATE_FAILED_ARG}',
+        "goto end",
+        ":done",
+        'start "" "%HUSNEXA_TARGET%"',
+        ":end",
         '(goto) 2>nul & del "%~f0"',
     ]
-    with open(script, "w", encoding="oem", errors="replace") as f:
+    with open(script, "w", encoding="ascii", newline="") as f:
         f.write("\r\n".join(lines) + "\r\n")
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
-    subprocess.Popen(["cmd", "/c", script], creationflags=flags, close_fds=True)
+    subprocess.Popen(["cmd", "/c", script], creationflags=flags, close_fds=True,
+                     env={**os.environ, "HUSNEXA_NEW": new_exe, "HUSNEXA_TARGET": target})

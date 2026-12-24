@@ -12,6 +12,7 @@ import json
 import os
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Optional
 
@@ -36,6 +37,15 @@ class FakeModem:
         self.temps: list[dict[str, Any]] = []
         self.macs: list[dict[str, Any]] = []
         self.speed_polls = 0
+        self.commands: list[str] = []
+        self.delay: dict[str, float] = {}  # command -> seconds it takes
+        self.single_login = False
+        self.active = self.max_active = 0  # requests handled at the same moment
+        self._count = threading.Lock()
+        self.lan_filter: dict[str, Any] = {"MACFEnable": False, "macFiterMode": 2, "macBlackLists": []}
+        self.wifi_filter: dict[str, Any] = {"MACFEnable": False, "macFiterMode": 1, "mapmacLists": []}
+        self.rates: dict[str, Any] = {"Enable": False, "ModeDown": 0, "ModeUp": 0, "MacLimitDown": "", "MacLimitUp": ""}
+        self.rates_unreadable = False
         self.devices = [
             {"DevName": "Test-Laptop", "MACAddress": "AA:BB:CC:00:00:01", "IPAddress": "192.168.100.11", "AccessType": "5G"},
             {"DevName": "unknown", "HostName": "tv-livingroom", "MACAddress": "AA:BB:CC:00:00:02", "IPAddress": "192.168.100.12", "AccessType": "2.4G"},
@@ -52,6 +62,18 @@ class FakeModem:
                 raw = self.rfile.read(int(self.headers.get("Content-Length", 0)))
                 req = json.loads(raw)
                 cmd = req.get("cmdType") or req.get("CmdType")
+                with outer._count:
+                    outer.commands.append(cmd)
+                    outer.active += 1
+                    outer.max_active = max(outer.max_active, outer.active)
+                time.sleep(outer.delay.get(cmd, 0))
+                try:
+                    self.answer(cmd, req, raw)
+                finally:
+                    with outer._count:
+                        outer.active -= 1
+
+            def answer(self, cmd: str, req: dict[str, Any], raw: bytes) -> None:
                 if cmd != "SET_WEB_LOGIN":
                     want = hmac.new(UUID.encode(), raw, hashlib.sha256).hexdigest()
                     if self.headers.get("X-XSRF-TOKEN") != want or not outer.logged:
@@ -80,6 +102,8 @@ class FakeModem:
         if cmd == "SET_WEB_LOGIN":
             if r.get("password") != hmac.new(b"fiberhome", self.password.encode(), hashlib.sha256).hexdigest():
                 return {"ret": 1, "errCode": 1}
+            if self.single_login and self.logged:
+                return {"ret": 1, "errCode": 3, "waitTime": 300}
             self.logged = True
             return {**ok, "uuid": UUID}
         if cmd == "SET_WEB_LOGOUT":
@@ -167,12 +191,33 @@ class FakeModem:
                     "speedaverage": ("19.80" if up else "90.10") if done else ""}
         if cmd == "GET_DEVICES_TOPO":
             return {**ok, "lanDeviceLists": self.devices}
-        if cmd in ("GET_MAC_FILTER",):
-            return {**ok, "MACFEnable": False, "macFiterMode": 2, "macBlackLists": []}
-        if cmd == "GET_MAP_MAC_FILTER":
-            return {**ok, "MACFEnable": False, "macFiterMode": 1, "mapmacLists": []}
+        for name, table, rows in (("MAC_FILTER", self.lan_filter, "macBlackLists"), ("MAP_MAC_FILTER", self.wifi_filter, "mapmacLists")):
+            if cmd == "GET_" + name:
+                return {**ok, **table}
+            if cmd == f"SET_{name}_ENABLE":
+                table["MACFEnable"] = r["MACFEnable"]
+                return ok
+            if cmd == f"SET_{name}_MODE":
+                table["macFiterMode"] = r["macFiterMode"]
+                return ok
+            if cmd == "ADD_" + name:
+                self.next_id += 1
+                table[rows].append({"index": self.next_id, "MAC": r["MAC"], "Enable": True})
+                return ok
+            if cmd == "DEL_" + name:
+                table[rows] = [i for i in table[rows] if i["index"] != r["index"]]
+                return ok
         if cmd == "GET_RATELMIT":
-            return {**ok, "Enable": False, "ModeDown": 0, "ModeUp": 0, "MacLimitDown": "", "MacLimitUp": ""}
+            return {"ret": -1} if self.rates_unreadable else {**ok, **self.rates}
+        if cmd == "SET_RATELIMIT_ENABLE":
+            self.rates["Enable"] = r["Enable"]
+            return ok
+        if cmd == "SET_RATELIMIT_TYPE":
+            self.rates["ModeDown" if r["ratelimitDirection"] == 2 else "ModeUp"] = r["Mode"]
+            return ok
+        if cmd == "SET_RATELIMIT":
+            self.rates["MacLimitDown" if r["ratelimitDirection"] == 2 else "MacLimitUp"] = r["mac"]
+            return ok
         return {"ret": -1}
 
 

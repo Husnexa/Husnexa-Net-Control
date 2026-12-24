@@ -7,15 +7,16 @@ Colours are the app's base "Dark" palette; the theme code in app.py maps them fo
 from __future__ import annotations
 
 import re
-import threading
 import time
 import tkinter as tk
+import urllib.error
 from tkinter import messagebox
 from typing import Any, Callable, Optional
 
 import customtkinter as ctk
 
-from modem_tools import DAY_NAMES, Parental, WifiNetwork
+from router_client import SessionLostError
+from modem_tools import DAY_NAMES, NO_ANSWER, Parental, WifiNetwork
 
 SECTIONS = ("Devices", "Wi-Fi", "Speed test", "Parental", "Modem")
 CARD = "#1E293B"
@@ -155,9 +156,13 @@ def ask_device(app: Any, schedule: str, choices: list[tuple[str, str]]) -> Optio
 
     if not choices:
         ctk.CTkLabel(win, text="Every connected device is already in a schedule.", text_color=MUTED).pack(padx=22, pady=22)
+    box: Any = win
+    if len(choices) > 8:
+        box = ctk.CTkScrollableFrame(win, width=396, height=300, fg_color="transparent")
+        box.pack(padx=6, pady=(10, 0))
     for name, mac in choices:
-        ctk.CTkButton(win, text=f"{name}    {mac}", anchor="w", fg_color="#334155", width=396,
-                      command=lambda it=(name, mac): pick(it)).pack(padx=22, pady=3)
+        ctk.CTkButton(box, text=f"{name}    {mac}", anchor="w", fg_color="#334155", width=396,
+                      command=lambda it=(name, mac): pick(it)).pack(padx=6 if box is not win else 22, pady=3)
     ctk.CTkButton(win, text="Cancel", width=90, fg_color="#7F1D1D", command=win.destroy).pack(padx=22, pady=14, anchor="e")
     win.bind("<Escape>", lambda _e: win.destroy())
     win.update_idletasks()
@@ -181,6 +186,7 @@ class ModemToolsUI:
         self.wifi_problem = ""  # why the Wi-Fi list is empty: "" = still reading, else the reason
         self.show_password: set[str] = set()
         self.parental: Optional[Parental] = None
+        self.parental_problem = ""
         self.speed_text = "Not run yet."
         self.speed_down = "-"
         self.speed_up = "-"
@@ -197,6 +203,8 @@ class ModemToolsUI:
     def reset(self) -> None:
         self.wifi, self.wifi_loaded, self.parental, self.wifi_problem = [], False, None, ""
         self.show_password.clear()
+        self.parental_problem = ""
+        self.speed_running = False
         self.speed_text, self.speed_down, self.speed_up = "Not run yet.", "-", "-"
 
     def status(self, text: str, color: str) -> None:
@@ -226,42 +234,38 @@ class ModemToolsUI:
             self._make_accessible(sw, sw.toggle)
         return sw
 
-    def run(self, busy: str, work: Callable[[], tuple[bool, str]], after: Callable[[bool, str], None]) -> None:
+    def busy(self) -> bool:
+        """True (with the "please wait" message) while the modem is busy: ask before opening a dialog, not after it."""
+        if self.app._router_busy:
+            self.app._router_start_action()
+            return True
+        return False
+
+    def on_idle(self) -> None:
+        """The modem is free again: load the open section if it could not be loaded while it was busy."""
+        section = self.app.router_section
+        if section == "Wi-Fi" and not self.wifi_loaded and not self.wifi_problem:
+            self.load_wifi()
+        elif section == "Parental" and self.parental is None and not self.parental_problem:
+            self.load_parental()
+
+    def run(self, busy: str, work: Callable[[Any], tuple[bool, str]], after: Callable[[bool, str], None]) -> None:
         """One action on the modem, off the UI thread. The modem answers one request at a time."""
         app = self.app
         if not self.client or not app._router_start_action():
             return
         self.status(busy, WARN)
 
-        def worker() -> None:
-            try:
-                ok, msg = work()
-            except Exception as exc:  # noqa: BLE001
-                ok, msg = False, f"{type(exc).__name__}: {exc}"
-            if app._running:
-                app.after(0, lambda: self._finished(ok, msg, after))
+        def done(res: Any, err: Optional[Exception]) -> None:
+            ok, msg = res if res is not None else (False, f"{type(err).__name__}: {err}")
+            after(ok, msg)
 
-        threading.Thread(target=worker, daemon=True).start()
+        app._modem_job(work, done)
 
-    def _finished(self, ok: bool, msg: str, after: Callable[[bool, str], None]) -> None:
-        self.app._router_busy = False
-        if self.client is None:  # logged out while it ran
-            return
-        after(ok, msg)
-
-    def in_background(self, work: Callable[[], Any], done: Callable[[Any, str], None]) -> None:
-        """A read that does not claim the modem for long (loading a list)."""
-        app = self.app
-
-        def worker() -> None:
-            try:
-                res, err = work(), ""
-            except Exception as exc:  # noqa: BLE001
-                res, err = None, f"{type(exc).__name__}: {exc}"
-            if app._running:
-                app.after(0, lambda: done(res, err))
-
-        threading.Thread(target=worker, daemon=True).start()
+    def read(self, work: Callable[[Any], Any], done: Callable[[Any, str], None]) -> None:
+        """Loads something. The caller checked that the modem is free; it is claimed like any other action."""
+        self.app._router_busy = True
+        self.app._modem_job(work, lambda res, err: done(res, f"{type(err).__name__}: {err}" if err else ""))
 
     # ---- entry points ----
 
@@ -295,8 +299,6 @@ class ModemToolsUI:
         self.wifi_problem = ""
 
         def done(res: Any, err: str) -> None:
-            if self.client is not c:
-                return
             if err:
                 self.wifi_problem = f"Could not read the Wi-Fi settings: {err}"
                 self.status(self.wifi_problem, BAD)
@@ -308,7 +310,7 @@ class ModemToolsUI:
             if self.app.router_section == "Wi-Fi":
                 self.draw_wifi()
 
-        self.in_background(c.get_wifi, done)
+        self.read(lambda cl: cl.get_wifi(), done)
 
     def draw_wifi(self) -> None:
         self.clear()
@@ -358,27 +360,46 @@ class ModemToolsUI:
             return
         self.run(
             f"Switching the {net.band} Wi-Fi {'on' if want else 'off'}...",
-            lambda: self._radio_work(net, want),
-            lambda ok, msg: self._wifi_done(ok, msg),
+            lambda c: self._radio_work(c, net, want),
+            lambda ok, msg: self._wifi_done(ok, msg, warn="could not confirm" in msg),
         )
 
-    def _radio_work(self, net: WifiNetwork, want: bool) -> tuple[bool, str]:
-        ok, msg = self.client.set_wifi_radio(net.index, want)
+    @staticmethod
+    def _send(send: Callable[[], tuple[bool, str]]) -> tuple[bool, str]:
+        """Not sent = failed. No answer after sending is normal when the Wi-Fi restarts: the read-back decides."""
+        try:
+            return send()
+        except urllib.error.URLError as exc:
+            return False, f"Nothing was changed, the modem could not be reached: {exc.reason}"
+        except NO_ANSWER:
+            return True, "The change was sent."
+
+    def _radio_work(self, c: Any, net: WifiNetwork, want: bool) -> tuple[bool, str]:
+        ok, msg = self._send(lambda: c.set_wifi_radio(net.index, want))
         if not ok:
             return ok, msg
-        time.sleep(1.5)
-        now = self.client.wifi_now(net.index)
-        if now is not None and now.radio_on != want:
+        now = None
+        for _ in range(3):
+            time.sleep(1.5)
+            if self.client is not c:
+                break
+            now = c.wifi_now(net.index) or now
+            if now is not None and now.radio_on == want:
+                net.radio_on = want  # the switch shows it even if the next read of the list fails
+                return True, f"{net.band} Wi-Fi switched {'on' if want else 'off'}."
+        if now is not None:
             return False, "The modem did not change the Wi-Fi switch."
-        return True, f"{net.band} Wi-Fi switched {'on' if want else 'off'}."
+        return True, f"{net.band} Wi-Fi: the command was sent (could not confirm: the modem is not answering). Press Refresh to check."
 
     def _wifi_done(self, ok: bool, msg: str, warn: bool = False) -> None:
         self.status(msg, (WARN if warn else OK) if ok else BAD)
-        self.in_background(self.client.get_wifi, self._wifi_reloaded)
+        self.read(lambda c: c.get_wifi(), self._wifi_reloaded)
 
     def _wifi_reloaded(self, res: Any, err: str) -> None:
         if res:
             self.wifi, self.wifi_loaded = res, True
+        elif err:
+            self.app.lbl_r_status.configure(text=self.app.lbl_r_status.cget("text") + "  The list could not be read again: press Refresh.", text_color=WARN)
         if self.app.router_section == "Wi-Fi":
             self.draw_wifi()
 
@@ -399,7 +420,7 @@ class ModemToolsUI:
         if not vals or vals[0] == net.ssid:
             return
         new = vals[0]
-        self.run(f"Changing the {net.band} Wi-Fi name...", lambda: self._change_checked(net, "name", new), lambda ok, m: self._wifi_done(ok, m, warn="could not confirm" in m))
+        self.run(f"Changing the {net.band} Wi-Fi name...", lambda c: self._change_checked(c, net, "name", new), lambda ok, m: self._wifi_done(ok, m, warn="could not confirm" in m))
 
     def change_password(self, net: WifiNetwork) -> None:
         if self.app._router_busy:
@@ -419,16 +440,17 @@ class ModemToolsUI:
         if not vals:
             return
         new = vals[0]
-        self.run(f"Changing the {net.band} Wi-Fi password...", lambda: self._change_checked(net, "password", new), lambda ok, m: self._wifi_done(ok, m, warn="could not confirm" in m))
+        self.run(f"Changing the {net.band} Wi-Fi password...", lambda c: self._change_checked(c, net, "password", new), lambda ok, m: self._wifi_done(ok, m, warn="could not confirm" in m))
 
-    def _change_checked(self, net: WifiNetwork, kind: str, value: str) -> tuple[bool, str]:
+    def _change_checked(self, c: Any, net: WifiNetwork, kind: str, value: str) -> tuple[bool, str]:
         """Send the change, then read it back from the modem so the screen tells what the modem really holds."""
-        c = self.client
-        ok, msg = (c.set_wifi_name if kind == "name" else c.set_wifi_password)(net.index, value)
+        ok, msg = self._send(lambda: (c.set_wifi_name if kind == "name" else c.set_wifi_password)(net.index, value))
         if not ok:
             return False, msg
         for attempt in range(6):  # the Wi-Fi restarts: the modem may not answer for a few seconds
             time.sleep(3 if attempt else 2)
+            if self.client is not c:
+                break  # logged out meanwhile
             now = c.wifi_now(net.index)
             if now is None:
                 continue
@@ -487,12 +509,18 @@ class ModemToolsUI:
 
         def ui(**kw: Any) -> None:
             if app._running:
-                app.after(0, lambda: self._set_speed(**kw))
+                app.after(0, lambda: self.client is c and self._set_speed(**kw))
 
-        def worker() -> None:
+        def ask(what: Callable[[], Any]) -> Any:  # one request at a time, so a logout can go in between
+            with c.job_lock:
+                if self.client is not c:
+                    raise RuntimeError("Logged out.")
+                return what()
+
+        def work(_c: Any) -> tuple[str, str]:
             final, color = "The speed test stopped.", OK
             try:
-                ok, msg = c.start_speed_test()
+                ok, msg = ask(c.start_speed_test)
                 if not ok:
                     raise RuntimeError(msg)
                 down_value: Optional[float] = None
@@ -502,7 +530,7 @@ class ModemToolsUI:
                     deadline = time.time() + 45
                     while not finished and time.time() < deadline:
                         time.sleep(1)
-                        s = c.speed_test_step(upload)
+                        s = ask(lambda: c.speed_test_step(upload))
                         if not s.ok:
                             continue
                         last = s.now if s.now is not None else last
@@ -526,19 +554,18 @@ class ModemToolsUI:
                     else:
                         down_value = value
                         ui(down=f"{value:.2f} Mbps")
+            except SessionLostError:
+                raise
             except Exception as exc:  # noqa: BLE001
                 final, color = str(exc) or type(exc).__name__, BAD
-            if app._running:
-                app.after(0, lambda: self._speed_over(final, color))
+            return final, color
 
-        threading.Thread(target=worker, daemon=True).start()
+        app._modem_job(work, lambda res, err: self._speed_over(*(res or (str(err), BAD))), lock=False)
 
     def _speed_over(self, text: str, color: str) -> None:
-        self.app._router_busy = False
         self.speed_running = False
         self._set_speed(phase=text, running=False)
-        if self.client is not None:
-            self.status(text, color)
+        self.status(text, color)
 
     # ================================================================ Parental control
 
@@ -547,11 +574,11 @@ class ModemToolsUI:
         if not c or self.app._router_busy:
             return
         self.status("Reading the parental control settings...", ACCENT)
+        self.parental_problem = ""
 
         def done(res: Any, err: str) -> None:
-            if self.client is not c:
-                return
             if err:
+                self.parental_problem = err
                 self.status(err, BAD)
                 return
             self.parental = res
@@ -559,21 +586,26 @@ class ModemToolsUI:
             if self.app.router_section == "Parental":
                 self.draw_parental()
 
-        self.in_background(c.get_parental, done)
+        self.read(lambda cl: cl.get_parental(), done)
 
     def parental_change(self, busy: str, work: Callable[[Any], tuple[bool, str]]) -> None:
         """Runs one change, then reads the settings back so the screen shows what the modem really holds."""
 
-        def job() -> tuple[bool, str]:
-            ok, msg = work(self.client)
+        def job(c: Any) -> tuple[bool, str]:
+            ok, msg = work(c)
             if ok:
-                self.parental = self.client.get_parental()
+                try:
+                    self.parental = c.get_parental()
+                except SessionLostError:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    return True, f"{msg} Saved, but the settings could not be read again ({exc}). Press Refresh."
             return ok, msg
 
         self.run(busy, job, self._parental_done)
 
     def _parental_done(self, ok: bool, msg: str) -> None:
-        self.status(msg, OK if ok else BAD)
+        self.status(msg, (WARN if "could not be read again" in msg else OK) if ok else BAD)
         if self.app.router_section == "Parental":
             self.draw_parental()
 
@@ -635,6 +667,8 @@ class ModemToolsUI:
         self.parental_change("Saving on the modem...", lambda c: c.set_parental_enabled(on))
 
     def new_schedule(self) -> None:
+        if self.busy():
+            return
         taken = [s.name.lower() for s in (self.parental.schedules if self.parental else [])]
 
         def check(v: list[str]) -> Optional[str]:
@@ -649,16 +683,20 @@ class ModemToolsUI:
             self.parental_change("Saving on the modem...", lambda c: c.add_schedule(vals[0]))
 
     def add_time(self, s: Any) -> None:
+        if self.busy():
+            return
         got = ask_time(self.app, s.name)
         if got:
             a, b, days = got
             self.parental_change("Saving on the modem...", lambda c: c.add_time(s.index, a, b, days))
 
     def remove_time(self, s: Any, t: Any) -> None:
-        if messagebox.askyesno(f"Remove {t.start}-{t.end}?", f'Devices in "{s.name}" lose internet during this time slot ({t.days}).\n\nRemove it?'):
+        if not self.busy() and messagebox.askyesno(f"Remove {t.start}-{t.end}?", f'Devices in "{s.name}" lose internet during this time slot ({t.days}).\n\nRemove it?'):
             self.parental_change("Saving on the modem...", lambda c: c.delete_time(s.index, t.index))
 
     def add_device(self, s: Any) -> None:
+        if self.busy():
+            return
         used = {d.mac for sc in (self.parental.schedules if self.parental else []) for d in sc.devices}
         choices = [(d.name, d.mac) for d in self.app.router_devices if d.mac.upper() not in used and d.conn_type != "Offline"]
         got = ask_device(self.app, s.name, choices)
@@ -668,11 +706,11 @@ class ModemToolsUI:
 
     def remove_device(self, s: Any, d: Any) -> None:
         who = d.description or d.mac
-        if messagebox.askyesno(f"Stop limiting {who}?", f'{who} leaves "{s.name}" and gets internet all day, with no time limit.\n\nRemove it?'):
+        if not self.busy() and messagebox.askyesno(f"Stop limiting {who}?", f'{who} leaves "{s.name}" and gets internet all day, with no time limit.\n\nRemove it?'):
             self.parental_change("Saving on the modem...", lambda c: c.remove_parental_device(d.index))
 
     def delete_schedule(self, s: Any) -> None:
-        if messagebox.askyesno(f'Delete "{s.name}"?', "Its devices go back to having internet all day.\n\nDelete the schedule?"):
+        if not self.busy() and messagebox.askyesno(f'Delete "{s.name}"?', "Its devices go back to having internet all day.\n\nDelete the schedule?"):
             self.parental_change("Saving on the modem...", lambda c: c.delete_schedule(s.index))
 
     # ================================================================ Modem
@@ -695,7 +733,7 @@ class ModemToolsUI:
             return
         if not messagebox.askyesno("Restart the modem?", "The internet and Wi-Fi are gone for about 2 minutes, for every device in the house.\n\nRestart now?"):
             return
-        self.run("Restarting the modem...", lambda: self.client.reboot(), self._restart_done)
+        self.run("Restarting the modem...", lambda c: c.reboot(), self._restart_done)
 
     def _restart_done(self, ok: bool, msg: str) -> None:
         if not ok:
@@ -725,10 +763,13 @@ class ModemToolsUI:
         if not vals:
             return
         old, new = vals[0], vals[1]
-        self.run("Changing the modem password...", lambda: self.client.change_login_password(old, new), self._password_done)
+        self.run("Changing the modem password...", lambda c: c.change_login_password(old, new),
+                 lambda ok, msg: self._password_done(ok, msg, new))
 
-    def _password_done(self, ok: bool, msg: str) -> None:
+    def _password_done(self, ok: bool, msg: str, new: str = "") -> None:
         if ok:
             self.app._router_session_ended(msg, OK)
+            if new:
+                self.app.modem_password_changed(new)
         else:
             self.status(msg, BAD)
