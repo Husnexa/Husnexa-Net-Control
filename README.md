@@ -44,7 +44,7 @@ Download the apk from its [latest release](https://github.com/Husnexa/Husnexa-Ne
 - **Themes** – Dark, Light, Ocean, Purple (remembered between runs)
 - System tray icon, optional "Start with Windows"
 - **Updates** – the app checks this repository's latest release a few seconds after it starts and
-  every 6 hours while it runs. When a newer version exists, Windows shows a message and the sidebar button turns green ("Update to vX.Y.Z"): click it, confirm, and the app downloads the new
+  every 6 hours while it runs. When a newer version exists, a green bar over every page says so (**Update now** / **Later**) and Windows shows a message: click **Update now**, confirm, and the app downloads the new
   `.exe`, verifies it (address, size and SHA-256 checksum) and restarts itself. You can also press
   "Check for updates" at any time.
 

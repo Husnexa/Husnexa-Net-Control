@@ -415,11 +415,11 @@ class StormFiberApp(ctk.CTk):
 
     def _build_layout(self) -> None:
         self.grid_columnconfigure(1, weight=1)
-        self.grid_rowconfigure(0, weight=1)
+        self.grid_rowconfigure(1, weight=1)  # row 0 is the update bar, empty until a new version is out
 
         # Sidebar
         sidebar = ctk.CTkFrame(self, width=220, corner_radius=0, fg_color="#0F172A")
-        sidebar.grid(row=0, column=0, sticky="nsew")
+        sidebar.grid(row=0, column=0, rowspan=2, sticky="nsew")
         sidebar.grid_propagate(False)
 
         logo_path = self._resource_path("logo.png")
@@ -550,7 +550,8 @@ class StormFiberApp(ctk.CTk):
 
         # Main Content Area
         self.content = ctk.CTkFrame(self, corner_radius=0, fg_color="#0B1120")
-        self.content.grid(row=0, column=1, sticky="nsew")
+        self.content.grid(row=1, column=1, sticky="nsew")
+        self._build_update_bar()
         self.content.grid_columnconfigure(0, weight=1)
         self.content.grid_rowconfigure(0, weight=1)
 
@@ -1914,6 +1915,7 @@ class StormFiberApp(ctk.CTk):
             self._set_update_button(f"🔄  Check for updates  (v{updater.APP_VERSION})")
         else:
             self._set_update_button(f"⬆  Update to v{self._update_info.version}", "#15803D")
+            self._show_update_bar()
 
     def _update_clicked(self) -> None:
         if self._update_busy:
@@ -1923,6 +1925,41 @@ class StormFiberApp(ctk.CTk):
         else:
             self._check_update(silent=False)
 
+    def _build_update_bar(self) -> None:
+        """The bar over every tab that says a new version is out. Not shown until there is one."""
+        self._update_later = ""  # the version the user pressed Later for
+        bar = self.update_bar = ctk.CTkFrame(self, corner_radius=0, fg_color="#15803D")
+        bar.grid_columnconfigure(0, weight=1)
+        self.lbl_update_bar = ctk.CTkLabel(bar, text="", font=ctk.CTkFont(size=15, weight="bold"), text_color="#FFFFFF", anchor="w")
+        self.lbl_update_bar.grid(row=0, column=0, sticky="w", padx=(20, 8), pady=10)
+        self.btn_bar_update = FocusButton(
+            bar, text="Update now", width=120, fg_color="#FFFFFF", hover_color="#DCFCE7", text_color="#14532D",
+            font=ctk.CTkFont(size=13, weight="bold"), command=self._start_update,
+        )
+        self.btn_bar_update.grid(row=0, column=1, padx=6, pady=10)
+        self.btn_bar_later = FocusButton(
+            bar, text="Later", width=70, fg_color="#166534", hover_color="#14532D", text_color="#FFFFFF", command=self._hide_update_bar,
+        )
+        self.btn_bar_later.grid(row=0, column=2, padx=(0, 20), pady=10)
+
+    def _show_update_bar(self, text: str = "") -> None:
+        """text: what the running download says. Without it: the offer, unless the user pressed Later for this version."""
+        info = self._update_info
+        if info is None:
+            return
+        if not text and info.version == self._update_later:
+            self.update_bar.grid_forget()  # also takes away a "please wait" or a failed download
+            return
+        self.lbl_update_bar.configure(text=text or f"New update available: version {info.version}  (you have {updater.APP_VERSION})")
+        for btn in (self.btn_bar_update, self.btn_bar_later):
+            btn.grid_remove() if text else btn.grid()
+        self.update_bar.grid(row=0, column=1, sticky="ew")
+
+    def _hide_update_bar(self) -> None:
+        if self._update_info is not None:
+            self._update_later = self._update_info.version
+        self.update_bar.grid_forget()
+
     def _update_tick(self) -> None:
         """Quiet check shortly after the start and every 6 hours: the app can stay in the tray for weeks."""
         self.after(6 * 3600 * 1000, self._update_tick)
@@ -1930,12 +1967,12 @@ class StormFiberApp(ctk.CTk):
             self._check_update(silent=True)
 
     def _tell_update(self, version: str) -> None:
-        """A Windows message, once per version: the green button cannot be seen while the window is hidden."""
+        """A Windows message, once per version: the update bar cannot be seen while the window is hidden."""
         if version == self._update_told or self.tray_icon is None:
             return
         self._update_told = version
         try:
-            self.tray_icon.notify(f"Version {version} is ready. Open the app and press the green update button.", "Husnexa Net Control: update available")
+            self.tray_icon.notify(f"Version {version} is ready. Open the app and press Update now.", "Husnexa Net Control: update available")
         except Exception:
             pass
 
@@ -1967,6 +2004,8 @@ class StormFiberApp(ctk.CTk):
             return
         if silent:
             self._reset_update_button()
+            if err:  # no internet right now: do not wait 6 hours
+                self.after(10 * 60 * 1000, lambda: self._update_info is None and self._check_update(silent=True))
             return
         self._set_update_button(
             "Could not check (no internet?)" if err else f"You have the latest version (v{updater.APP_VERSION})"
@@ -1977,8 +2016,11 @@ class StormFiberApp(ctk.CTk):
         info = self._update_info
         if info is None:
             return
+        if self._update_busy:
+            return
         if self._router_busy:
             self._set_update_button("Wait: router action running")
+            self._show_update_bar("Please wait: an action is still running on the modem.")
             self.after(3000, self._reset_update_button)
             return
         from tkinter import messagebox
@@ -2010,7 +2052,7 @@ class StormFiberApp(ctk.CTk):
             pct = int(done * 100 / total) if total else 0
             if pct != last["pct"] and self._running:
                 last["pct"] = pct
-                self.after(0, lambda: self._set_update_button(f"Downloading update... {pct}%", "#2563EB"))
+                self.after(0, lambda: self._show_download(pct))
 
         def worker() -> None:
             try:
@@ -2021,8 +2063,13 @@ class StormFiberApp(ctk.CTk):
             if self._running:
                 self.after(0, lambda: self._finish_update(path, err))
 
-        self._set_update_button("Downloading update... 0%", "#2563EB")
+        self._show_download(0)
         threading.Thread(target=worker, daemon=True).start()
+
+    def _show_download(self, pct: int) -> None:
+        if self._update_busy:
+            self._set_update_button(f"Downloading update... {pct}%", "#2563EB")
+            self._show_update_bar(f"Downloading update... {pct}%  The app restarts by itself.")
 
     def _finish_update(self, path: str, err: str) -> None:
         self._update_busy = False

@@ -5,6 +5,7 @@ Skipped where there is no desktop or customtkinter. No scan, ping, tray icon or 
 
 from __future__ import annotations
 
+import gc
 import os
 import sys
 import tempfile
@@ -55,6 +56,10 @@ class AppSessionTest(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.app._on_close()
+        # Free the closed window here: if the garbage collector did it in a worker thread of the next test, Tk would
+        # wait a second for every variable and picture, and that test would time out.
+        self.app = None
+        gc.collect()
         self.assertFalse(self.m.logged, "the modem's login must be free after the app is closed")
         self.m.stop()
         self.assertEqual([], self.errors)
@@ -238,6 +243,8 @@ class AppSessionTest(unittest.TestCase):
         again.withdraw()
         self.assertEqual(("test1234", 1), (again.entry_r_pass.get(), again.chk_r_remember.get()))
         again._on_close()
+        del again
+        gc.collect()
         self.app.tools.run("...", lambda c: c.change_login_password("test1234", "Admin#New2026"),
                            lambda ok, msg: self.app.tools._password_done(ok, msg, "Admin#New2026"))
         self.wait(lambda: self.app.router_client is None)
@@ -270,6 +277,18 @@ class AppSessionTest(unittest.TestCase):
         self.assertEqual(1, len(told))
         self.assertIn("9.9.9", told[0])
         self.assertIn("9.9.9", self.app.btn_update.cget("text"))
+        self.assertIn("9.9.9", self.app.lbl_update_bar.cget("text"))
+        for tab in self.app.tabs:  # over every page
+            self.app._show_tab(tab)
+            self.app.update()
+            self.assertTrue(self.app.update_bar.winfo_ismapped(), tab)
+        self.app.btn_bar_later.invoke()
+        self.app._on_update_checked(info, "", True)
+        self.app.update()
+        self.assertFalse(self.app.update_bar.winfo_ismapped(), "Later hides this version")
+        self.app._on_update_checked(A.updater.UpdateInfo("9.9.10", "", info.url, 1, info.sha256), "", True)
+        self.app.update()
+        self.assertTrue(self.app.update_bar.winfo_ismapped(), "a newer version is shown again")
 
     def test_idle_logout_in_the_tray(self) -> None:
         self.app._minimize_to_tray()
