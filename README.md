@@ -146,6 +146,8 @@ Use it only on a network you own or administer.
 
 Questions, problems or ideas: email **[support@husnexa.pk](mailto:support@husnexa.pk)** or [open an issue](https://github.com/Husnexa/Husnexa-Net-Control/issues).
 
+Website: **[husnexa.pk/apps/net-control](https://husnexa.pk/apps/net-control/)**
+
 ## License
 
 [MIT](LICENSE) © M.Husnan
