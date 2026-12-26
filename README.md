@@ -1,7 +1,7 @@
 # Husnexa Net Control
 
 Windows desktop app to see who is on your network and to **block** or **speed-limit** any device from your
-FiberHome (StormFiber) modem. Built with Python and customtkinter. Crafted by M.Husnan.
+FiberHome (StormFiber) modem. Built with Python and customtkinter. Crafted by M. Husnan.
 
 ![Router Control](docs/screenshots/router-control.png)
 
@@ -11,7 +11,7 @@ FiberHome (StormFiber) modem. Built with Python and customtkinter. Crafted by M.
 
 ## Download
 
-Get **`HusnexaNetControl.exe`** from the [latest release](../../releases/latest) and run it. No install and no Python needed
+Get **`HusnexaNetControl.exe`** from the [latest release](https://github.com/Husnexa/Husnexa-Net-Control/releases/latest) and run it. No install and no Python needed
 (Windows 10 / 11).
 
 Windows SmartScreen may say "Windows protected your PC" because the file is not code-signed: click **More info → Run anyway**.
@@ -150,4 +150,4 @@ Website: **[husnexa.pk/apps/net-control](https://husnexa.pk/apps/net-control/)**
 
 ## License
 
-[MIT](LICENSE) © M.Husnan
+[MIT](LICENSE) © M. Husnan
